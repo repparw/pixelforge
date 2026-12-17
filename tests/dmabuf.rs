@@ -432,7 +432,9 @@ fn encode_reference(
     let mut stream = Vec::new();
     for frame in frames {
         input.upload(YuvLayout::Nv12, frame)?;
-        stream.extend(pollster::block_on(encoder.submit(Frame::image(input.source()))?)?.data);
+        stream.extend_from_slice(
+            &pollster::block_on(encoder.submit(Frame::image(input.source()))?)?.data,
+        );
     }
     Ok(stream)
 }
@@ -448,7 +450,7 @@ fn encode_external(
     for frame in frames {
         producer.write(frame)?;
         let packet = pollster::block_on(encoder.submit(Frame::external(external))?)?;
-        stream.extend(packet.data);
+        stream.extend_from_slice(&packet.data);
     }
     Ok(stream)
 }
@@ -575,9 +577,13 @@ fn rgb_buffers_are_converted_directly() -> Result<(), Box<dyn std::error::Error>
                 layout: vk::ImageLayout::GENERAL,
             },
         )?;
-        reference.extend(pollster::block_on(reference_encoder.submit(Frame::image(&image))?)?.data);
+        reference.extend_from_slice(
+            &pollster::block_on(reference_encoder.submit(Frame::image(&image))?)?.data,
+        );
         producer.write(&data)?;
-        stream.extend(pollster::block_on(encoder.submit(Frame::external(&allocated))?)?.data);
+        stream.extend_from_slice(
+            &pollster::block_on(encoder.submit(Frame::external(&allocated))?)?.data,
+        );
     }
     assert!(stream == reference, "converted DMA-BUF differs");
     Ok(())
