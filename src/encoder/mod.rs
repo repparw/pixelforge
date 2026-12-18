@@ -698,7 +698,7 @@ pub use source::{Conversion, ConversionPreference, RgbSource, Source};
 pub use source_image::{Handoff, SourceImage};
 
 /// Statistic about the encoded video packet.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct EncodedPacketStats {
     /// GPU encode time in nanoseconds, or `None` when the video encode queue
     /// has no timestamps.
@@ -711,7 +711,6 @@ pub struct EncodedPacketStats {
 }
 
 /// Encoded video packet.
-#[derive(Debug, Clone)]
 pub struct EncodedPacket {
     /// Encoded bitstream data.
     pub data: Vec<u8>,
@@ -733,12 +732,56 @@ pub struct EncodedPacket {
     pub dts: i64,
     /// Stats about the packet.
     pub stats: EncodedPacketStats,
+    /// Pool to return `data` to on drop, if this packet came from an encoder
+    /// pipeline.
+    pub(crate) buffer_pool: Option<std::sync::Arc<pipeline::BitstreamBufferPool>>,
+}
+
+impl std::fmt::Debug for EncodedPacket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncodedPacket")
+            .field("data", &self.data)
+            .field("frame_type", &self.frame_type)
+            .field("is_recovery_frame", &self.is_recovery_frame)
+            .field("pts", &self.pts)
+            .field("dts", &self.dts)
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl Clone for EncodedPacket {
+    fn clone(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            frame_type: self.frame_type,
+            is_recovery_frame: self.is_recovery_frame,
+            pts: self.pts,
+            dts: self.dts,
+            stats: self.stats,
+            buffer_pool: None,
+        }
+    }
+}
+
+impl Drop for EncodedPacket {
+    fn drop(&mut self) {
+        if let Some(pool) = self.buffer_pool.take() {
+            pool.recycle(std::mem::take(&mut self.data));
+        }
+    }
 }
 
 impl EncodedPacket {
     /// Whether a decoder can start at this packet: an IDR frame.
     pub fn is_key_frame(&self) -> bool {
         self.frame_type == FrameType::Idr
+    }
+
+    /// Consume the packet and return its owned bitstream buffer without
+    /// returning it to the encoder's buffer pool.
+    pub fn into_data(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.data)
     }
 }
 
@@ -1064,22 +1107,20 @@ mod tests {
 
         #[test]
         fn test_packet_creation() {
-            let packet = EncodedPacket {
+            let mut packet = EncodedPacket {
                 data: vec![0x00, 0x00, 0x00, 0x01, 0x67],
                 frame_type: FrameType::Idr,
                 is_recovery_frame: false,
                 pts: 0,
                 dts: 0,
                 stats: EncodedPacketStats::default(),
+                buffer_pool: None,
             };
 
             assert!(packet.is_key_frame());
             assert_eq!(packet.data.len(), 5);
 
-            let packet = EncodedPacket {
-                frame_type: FrameType::P,
-                ..packet
-            };
+            packet.frame_type = FrameType::P;
             assert!(!packet.is_key_frame());
         }
     }

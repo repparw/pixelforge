@@ -946,6 +946,7 @@ impl<C: VideoCodec> CodecEncoder<C> {
                     frame_latency_ns: latency,
                     wall_latency_ns: 0,
                 },
+                buffer_pool: None,
             })?;
             next += 1;
         }

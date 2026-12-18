@@ -555,7 +555,7 @@ fn by_hand_and_by_encoder(
     for (_, src) in &sources {
         let slot = by_hand.input_slot()?;
         convert_into(&mut converter, src.image, slot.image())?;
-        a.extend(pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
+        a.extend_from_slice(&pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
     }
 
     let mut b = Vec::new();
@@ -565,11 +565,11 @@ fn by_hand_and_by_encoder(
         if pipelined {
             pending.push(packet);
         } else {
-            b.extend(pollster::block_on(packet)?.data);
+            b.extend_from_slice(&pollster::block_on(packet)?.data);
         }
     }
     for packet in pending {
-        b.extend(pollster::block_on(packet)?.data);
+        b.extend_from_slice(&pollster::block_on(packet)?.data);
     }
     drop(sources);
     Ok((a, b))
@@ -654,7 +654,7 @@ fn encode_is_deterministic() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let slot = encoder.input_slot()?;
                 convert_into(&mut converter, src.image, slot.image())?;
-                packets.push(pollster::block_on(encoder.submit(Frame::input(slot))?)?.data);
+                packets.push(pollster::block_on(encoder.submit(Frame::input(slot))?)?.into_data());
             }
             Ok(packets)
         };
