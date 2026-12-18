@@ -8,13 +8,22 @@ use super::frame::{Frame, FrameSource, InputSlot};
 use super::input::{FrameInput, FrameSync, SourceOwnership};
 use super::source::{Conversion, Source, plan};
 use super::source_image::SourceImage;
-use super::{Codec, EncodeConfig, EncodeFuture, StreamColor};
+use super::{Codec, EncodeConfig, EncodeFuture, RateControl, StreamColor};
 use crate::converter::ColorConverter;
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
 use crate::vulkan::VideoContext;
 
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A new encoder's id, unique among every kind of encoder: a [`DmaBufImage`]
+/// remembers the one that made it.
+///
+/// [`DmaBufImage`]: crate::DmaBufImage
+#[cfg_attr(not(feature = "pyrowave"), allow(dead_code))]
+pub(crate) fn next_encoder_id() -> u64 {
+    NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The codec-erased operations every [`CodecEncoder`] exposes.
 ///
@@ -24,10 +33,12 @@ pub(crate) trait EncoderApi: Send {
     fn common(&self) -> &EncoderCommon;
     fn input_image(&self) -> vk::Image;
     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
+    fn encode_frame_now(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture>;
     fn flush(&mut self) -> Result<()>;
     fn request_idr(&mut self);
-    fn invalidate_reference_frames(&mut self, first_lost_display_order: u64);
+    fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool;
     fn set_color(&mut self, color: StreamColor) -> Result<()>;
+    fn set_rate_control(&mut self, rate_control: RateControl);
 }
 
 impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
@@ -40,17 +51,23 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
     fn encode_frame(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
         CodecEncoder::encode_frame(self, input, sync)
     }
+    fn encode_frame_now(&mut self, input: FrameInput, sync: FrameSync) -> Result<EncodeFuture> {
+        CodecEncoder::encode_frame_now(self, input, sync)
+    }
     fn flush(&mut self) -> Result<()> {
         CodecEncoder::flush(self)
     }
     fn request_idr(&mut self) {
         CodecEncoder::request_idr(self)
     }
-    fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) {
+    fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
         CodecEncoder::invalidate_reference_frames(self, first_lost_display_order)
     }
     fn set_color(&mut self, color: StreamColor) -> Result<()> {
         CodecEncoder::set_color(self, color)
+    }
+    fn set_rate_control(&mut self, rate_control: RateControl) {
+        CodecEncoder::set_rate_control(self, rate_control)
     }
 }
 
@@ -61,11 +78,13 @@ impl<C: VideoCodec> EncoderApi for CodecEncoder<C> {
 /// frames into the stream's YUV. Frames go in through [`Encoder::submit`],
 /// whatever the conversion.
 pub struct Encoder {
+    /// Declared before `inner` so `ColorConverter::drop` waits on the compute
+    /// queue before `inner` destroys the input images it may still be writing.
+    converter: Option<ColorConverter>,
     inner: Box<dyn EncoderApi>,
     context: VideoContext,
     config: EncodeConfig,
     conversion: Conversion,
-    converter: Option<ColorConverter>,
     /// Added to every packet's timestamps: the frames encoded before the
     /// codec encoder was last made again.
     pts_offset: u64,
@@ -93,6 +112,7 @@ impl Encoder {
     /// [`EncodeConfig::conversion`] asks for one that cannot.
     pub fn new(context: VideoContext, config: EncodeConfig) -> Result<Self> {
         config.rate_control.check(config.codec)?;
+        super::bframes::check_config(&config)?;
         let plan = plan(&context, &config)?;
         if let Some(format) = plan.rgb_input {
             super::rgb::check_rgb_input(&context, &config, format)?;
@@ -115,7 +135,7 @@ impl Encoder {
             conversion: plan.conversion,
             converter,
             pts_offset: 0,
-            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_encoder_id(),
             ticket: 0,
             last_frame_slot: None,
             generation: 0,
@@ -130,8 +150,44 @@ impl Encoder {
     }
 
     /// The configuration, with any colour description set since.
+    ///
+    /// Its [`EncodeConfig::rate_control`] is the one the encoder was made
+    /// with. [`Self::rate_control`] is the one it uses now.
     pub fn config(&self) -> &EncodeConfig {
         &self.config
+    }
+
+    /// The rate control the encoder uses now: the one it was made with, or
+    /// the last one [`Self::set_rate_control`] set.
+    pub fn rate_control(&self) -> RateControl {
+        self.inner.common().config.rate_control
+    }
+
+    /// Change the bitrate from the next frame encoded on, with no key frame.
+    ///
+    /// For a stream that follows the capacity of a network: a sender that
+    /// sees the link get slower lowers the bitrate, and raises it again
+    /// later.
+    ///
+    /// The rate control mode stays the one the encoder was made with, so
+    /// `rate_control` has to be of the same kind as
+    /// [`EncodeConfig::rate_control`]. Its peak (the bitrate of
+    /// [`RateControl::Cbr`], the `max` of [`RateControl::Vbr`]) can be at
+    /// most the peak the encoder was made with: the stream header states a
+    /// level, which is chosen for that peak. To have room to go up, make the
+    /// encoder with the highest bitrate the stream may use, and lower it
+    /// right away. A [`RateControl::Cqp`] can change to another quantizer.
+    ///
+    /// The encode of the next frame changes the session's rate control with
+    /// a control command, without a reset, so the stream goes on with no
+    /// IDR. With B-frames, the frames that wait for their group are encoded
+    /// after this, so they use the new bitrate too. The change lasts across
+    /// [`Self::reconfigure`].
+    pub fn set_rate_control(&mut self, rate_control: RateControl) -> Result<()> {
+        rate_control.check(self.config.codec)?;
+        rate_control.check_change_from(self.config.rate_control)?;
+        self.inner.set_rate_control(rate_control);
+        Ok(())
     }
 
     /// The encoder's input image for the next frame, to write it in place.
@@ -201,7 +257,20 @@ impl Encoder {
             FrameSource::External(external) => external.fills_input_image(),
             _ => true,
         };
-        let frame_slot = self.inner.common().pipeline.current_index();
+        // The release of a frame written in place is its encode, which with
+        // B-frames may come in a later call, after the sync_file for it had
+        // to be handed out.
+        #[cfg(feature = "dmabuf")]
+        if frame.signal_sync_file
+            && matches!(frame.source, FrameSource::Input(_))
+            && self.config().b_frames > 0
+        {
+            return Err(PixelForgeError::InvalidInput(
+                "with B-frames, a frame written into an input slot has no release sync_file"
+                    .to_string(),
+            ));
+        }
+        let frame_slot = self.inner.common().pipeline.next_index();
 
         #[cfg_attr(not(feature = "dmabuf"), allow(unused_mut))]
         let mut sync = FrameSync {
@@ -212,12 +281,14 @@ impl Encoder {
         #[cfg(feature = "dmabuf")]
         let slot = {
             // The slot's semaphores are free once the slot is.
-            let _ = self.inner.input_image();
-            let slot = self.inner.common().pipeline.current_index();
+            let slot = frame_slot;
             if frame.wait_sync_file.is_some() || frame.signal_sync_file {
                 let files = match &mut self.sync_files {
                     Some(files) => files,
-                    files @ None => files.insert(super::external::SyncFiles::new(&self.context)?),
+                    files @ None => files.insert(super::external::SyncFiles::new(
+                        &self.context,
+                        self.inner.common().pipeline.slot_count(),
+                    )?),
                 };
                 if let Some(fence) = frame.wait_sync_file {
                     sync.waits.push(files.import_wait(slot, fence)?);
@@ -330,7 +401,7 @@ impl Encoder {
         let common = self.inner.common();
         // The encode writes nothing into its own slot's image, so the frame
         // stays where it is for the next repeat.
-        let other_slot = last != common.pipeline.current_index();
+        let other_slot = last != common.pipeline.next_index();
         let input = if other_slot {
             let slot = common.pipeline.slot(last);
             FrameInput::Direct {
@@ -350,7 +421,10 @@ impl Encoder {
         } else {
             FrameInput::InPlace
         };
-        let mut future = self.inner.encode_frame(input, FrameSync::default())?;
+        // Encoded now, with the frames that wait before it: no frame arrives
+        // after it to end their group, and its source may be another slot's
+        // image.
+        let mut future = self.inner.encode_frame_now(input, FrameSync::default())?;
         future.pts_offset = self.pts_offset;
         if other_slot {
             // The next frame may be written into that slot's image.
@@ -426,7 +500,20 @@ impl Encoder {
     /// The window does not depend on how many references the device can
     /// predict from per frame. A device that predicts from one or two still
     /// keeps the whole window, and recovers from the older frames in it.
-    pub fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) {
+    ///
+    /// With B-frames, packets come in decode order, so the client lost every
+    /// frame encoded after the lost one, also B-frames shown before it. The
+    /// encoder drops every reference from the first frame it encoded that is
+    /// shown at or after `first_lost_display_order`. The frames that wait for
+    /// their group are encoded later from the references that survive. If
+    /// none survives, the oldest frame that waits is encoded at once as the
+    /// IDR.
+    ///
+    /// Returns `true` when a reference survives: the next frame shown
+    /// recovers from it and its packet has
+    /// [`EncodedPacket::is_recovery_frame`](super::EncodedPacket::is_recovery_frame)
+    /// set. `false` means the next frame is an IDR.
+    pub fn invalidate_reference_frames(&mut self, first_lost_display_order: u64) -> bool {
         let local = first_lost_display_order.saturating_sub(self.pts_offset);
         self.inner.invalidate_reference_frames(local)
     }
@@ -494,6 +581,9 @@ impl Encoder {
         self.inner.flush()?;
         let encoded = self.inner.common().input_frame_num;
         let mut next = Self::new(self.context.clone(), config)?;
+        // Made with the rate control the encoder was made with, it goes on
+        // with the one set since, which was checked against that.
+        next.inner.set_rate_control(self.rate_control());
         next.pts_offset = self.pts_offset + encoded;
         next.id = self.id;
         // A slot taken before is not a slot of the new encoder.

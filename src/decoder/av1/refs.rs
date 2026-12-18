@@ -152,9 +152,9 @@ impl RefState {
             film_grain: header.film_grain.clone(),
             dpb_slot,
         };
-        for (i, dst) in self.slots.iter_mut().enumerate() {
+        for (i, target) in self.slots.iter_mut().enumerate() {
             if (header.refresh_frame_flags >> i) & 1 != 0 {
-                *dst = slot.clone();
+                *target = slot.clone();
             }
         }
     }

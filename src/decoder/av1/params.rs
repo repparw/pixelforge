@@ -654,7 +654,7 @@ pub(crate) fn parse_film_grain(
     g.ar_coeff_lag = r.f(2)? as u8;
     let num_pos_luma = 2 * g.ar_coeff_lag as usize * (g.ar_coeff_lag as usize + 1);
     let num_pos_chroma = if g.num_y_points != 0 {
-        for coeff in g.ar_coeffs_y_plus_128.iter_mut().take(num_pos_luma) {
+        for coeff in &mut g.ar_coeffs_y_plus_128[..num_pos_luma] {
             *coeff = r.f(8)? as u8;
         }
         num_pos_luma + 1
@@ -662,12 +662,12 @@ pub(crate) fn parse_film_grain(
         num_pos_luma
     };
     if g.chroma_scaling_from_luma || g.num_cb_points != 0 {
-        for coeff in g.ar_coeffs_cb_plus_128.iter_mut().take(num_pos_chroma) {
+        for coeff in &mut g.ar_coeffs_cb_plus_128[..num_pos_chroma] {
             *coeff = r.f(8)? as u8;
         }
     }
     if g.chroma_scaling_from_luma || g.num_cr_points != 0 {
-        for coeff in g.ar_coeffs_cr_plus_128.iter_mut().take(num_pos_chroma) {
+        for coeff in &mut g.ar_coeffs_cr_plus_128[..num_pos_chroma] {
             *coeff = r.f(8)? as u8;
         }
     }

@@ -363,6 +363,8 @@ pub(crate) fn create_bitstream_buffer(
 
     let mem_requirements = unsafe { context.device().get_buffer_memory_requirements(buffer) };
 
+    // The CPU reads an encoder's output back every frame, which is slow from
+    // uncached (write-combined) memory, so prefer a cached type for it.
     let memory_type_index = select_bitstream_memory_type(
         context.memory_properties(),
         mem_requirements.memory_type_bits,

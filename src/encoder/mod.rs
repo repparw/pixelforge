@@ -4,18 +4,20 @@
 //! - Core encoder types and configuration (`EncodeConfig`, `EncodedPacket`, etc.)
 //! - GOP structure management (`gop` module) - reusable for H.264/H.265.
 
-mod api;
+pub(crate) mod api;
 pub(crate) mod av1;
+mod bframes;
 pub(crate) mod codec;
 #[cfg(feature = "dmabuf")]
 pub mod external;
-mod frame;
+pub(crate) mod frame;
 pub(crate) mod gop;
 pub(crate) mod h264;
 pub(crate) mod h265;
 pub(crate) mod input;
 pub(crate) mod pipeline;
 pub(crate) mod profile;
+pub(crate) mod references;
 pub(crate) mod resources;
 pub(crate) mod rgb;
 mod source;
@@ -177,6 +179,28 @@ impl RateControl {
             Self::Cbr { .. } | Self::Vbr { .. } => {}
         }
         Ok(())
+    }
+
+    /// Why an encoder made with `initial` cannot change to this, if it
+    /// cannot: the mode has to stay, and the peak cannot go above the one it
+    /// was made with.
+    pub(crate) fn check_change_from(&self, initial: RateControl) -> crate::error::Result<()> {
+        let invalid = |reason: String| Err(crate::error::PixelForgeError::InvalidInput(reason));
+        match (initial, *self) {
+            (Self::Cqp { .. }, Self::Cqp { .. }) => Ok(()),
+            (Self::Cbr { bitrate: limit }, Self::Cbr { bitrate: peak })
+            | (Self::Vbr { max: limit, .. }, Self::Vbr { max: peak, .. }) => {
+                if peak > limit {
+                    return invalid(format!(
+                        "a peak bitrate of {peak} is above the {limit} the encoder was made with"
+                    ));
+                }
+                Ok(())
+            }
+            _ => invalid(format!(
+                "the rate control mode cannot change, from {initial:?} to {self:?}"
+            )),
+        }
     }
 }
 
@@ -419,6 +443,17 @@ pub struct EncodeConfig {
     /// as the device allows, which can be fewer. The device's DPB size can
     /// also lower it.
     pub max_reference_frames: u32,
+    /// The most references one frame predicts from, capped at the device's limit;
+    /// `None` predicts from as many as the device allows. Fewer cost less to
+    /// encode, and the rest of the window stays for invalidation. B-frames
+    /// still predict from one reference on each side.
+    pub active_reference_frames: Option<u32>,
+    /// How many B-frames go between two reference frames; see
+    /// [`Self::with_b_frames`].
+    pub b_frames: u32,
+    /// Whether B-frames are references; see
+    /// [`Self::with_b_frame_references`].
+    pub b_frame_references: BFrameReferences,
     /// VBV/HRD virtual buffer size in milliseconds, for
     /// [`RateControl::Cbr`] and [`RateControl::Vbr`].
     /// Controls how much the encoder can deviate from the target bitrate
@@ -447,6 +482,8 @@ pub struct EncodeConfig {
     pub encode_content_hint: EncodeContentHint,
     /// Encoder tuning mode.
     pub encoder_tuning_mode: EncoderTuningMode,
+    /// The driver's quality level; see [`Self::with_quality_level`].
+    pub quality_level: u32,
 }
 
 impl EncodeConfig {
@@ -467,6 +504,9 @@ impl EncodeConfig {
             },
             gop_size: DEFAULT_GOP_SIZE,
             max_reference_frames: DEFAULT_MAX_REFERENCE_FRAMES,
+            active_reference_frames: None,
+            b_frames: 0,
+            b_frame_references: BFrameReferences::Flat,
             virtual_buffer_size_ms: 1000,
             initial_virtual_buffer_size_ms: 1000,
             color: StreamColor::default(),
@@ -475,6 +515,7 @@ impl EncodeConfig {
             encode_usage_hint: EncodeUsageHint::Default,
             encode_content_hint: EncodeContentHint::Default,
             encoder_tuning_mode: EncoderTuningMode::Default,
+            quality_level: 0,
         }
     }
 
@@ -530,6 +571,45 @@ impl EncodeConfig {
     /// [`max_reference_frames`](Self::max_reference_frames)).
     pub fn with_max_reference_frames(mut self, count: u32) -> Self {
         self.max_reference_frames = count;
+        self
+    }
+
+    /// Set the most references a frame predicts from (see
+    /// [`active_reference_frames`](Self::active_reference_frames)).
+    pub fn with_active_reference_frames(mut self, count: u32) -> Self {
+        self.active_reference_frames = Some(count);
+        self
+    }
+
+    /// Encode `count` B-frames between two reference frames, at most
+    /// [`MAX_B_FRAMES`]. 0, the default, encodes none and adds no latency.
+    ///
+    /// A B-frame predicts from a frame shown after it, so it is encoded only
+    /// once that frame was submitted. That adds `count` frames of latency,
+    /// and it changes what [`Encoder::submit`] gives back: the future of the
+    /// k-th submit resolves with the k-th packet of the stream, in decode
+    /// order, which is the packet of another frame. So a future may resolve
+    /// only after later submits, and `block_on(encoder.submit(frame)?)`
+    /// never returns. Keep the futures in a queue, and call
+    /// [`Encoder::flush`] at the end of the stream before draining it.
+    ///
+    /// Three more things change. [`Encoder::invalidate_reference_frames`]
+    /// makes the next frame an IDR. A DMA-BUF is copied at submit and not
+    /// read directly. And a frame written into an
+    /// [`InputSlot`] cannot ask for a release sync_file,
+    /// because the encode that reads it may come later than the call.
+    ///
+    /// [`Encoder::new`] returns an error if the device cannot encode
+    /// B-frames for the profile; see
+    /// [`VideoContext::supports_b_frames`](crate::VideoContext::supports_b_frames).
+    pub fn with_b_frames(mut self, count: u32) -> Self {
+        self.b_frames = count;
+        self
+    }
+
+    /// Choose whether B-frames are references, see [`BFrameReferences`].
+    pub fn with_b_frame_references(mut self, references: BFrameReferences) -> Self {
+        self.b_frame_references = references;
         self
     }
 
@@ -590,9 +670,27 @@ impl EncodeConfig {
         self.encoder_tuning_mode = mode;
         self
     }
+
+    /// Set the driver's quality level. 0 (the default) is the fastest. A
+    /// higher level searches more: the stream is smaller at the same quality,
+    /// and each frame takes longer to encode. No level adds frames of delay.
+    ///
+    /// The highest level is one less than what
+    /// [`VideoContext::encode_quality_levels`](crate::VideoContext::encode_quality_levels)
+    /// returns, and it differs between devices and codecs. [`Encoder::new`]
+    /// returns an error for a level the device does not have.
+    ///
+    /// On an NVIDIA RTX 5080 (driver 615.78.08) at 1080p, AV1 at level 6
+    /// needs about 5% fewer bits than at level 0, and each frame takes about
+    /// 1.9 ms more.
+    pub fn with_quality_level(mut self, level: u32) -> Self {
+        self.quality_level = level;
+        self
+    }
 }
 
 pub use api::Encoder;
+pub use bframes::{BFrameReferences, BFrameSupport, MAX_B_FRAMES};
 pub use frame::{Frame, InputSlot};
 pub use pipeline::EncodeFuture;
 pub use source::{Conversion, ConversionPreference, RgbSource, Source};
@@ -618,10 +716,20 @@ pub struct EncodedPacket {
     pub data: Vec<u8>,
     /// Frame type.
     pub frame_type: FrameType,
-    /// Presentation timestamp.
+    /// Whether this is the first frame shown after
+    /// [`Encoder::invalidate_reference_frames`](crate::Encoder::invalidate_reference_frames)
+    /// returned `true`: it predicts only from frames before the loss, so a
+    /// client that stopped decoding at the loss can start again here.
+    /// Moonlight's protocol marks it as frame type 5. Never set on a key frame.
+    pub is_recovery_frame: bool,
+    /// Presentation timestamp: the number of the frame in the order it was
+    /// submitted.
     pub pts: u64,
-    /// Decode timestamp.
-    pub dts: u64,
+    /// Decode timestamp. Equal to `pts` without B-frames, and for AV1,
+    /// whose packets are in display order. With B-frames in H.264 and H.265
+    /// it counts the packets, and starts below zero so that it is never
+    /// after `pts`.
+    pub dts: i64,
     /// Stats about the packet.
     pub stats: EncodedPacketStats,
     /// Pool to return `data` to on drop, if this packet came from an encoder
@@ -634,6 +742,7 @@ impl std::fmt::Debug for EncodedPacket {
         f.debug_struct("EncodedPacket")
             .field("data", &self.data)
             .field("frame_type", &self.frame_type)
+            .field("is_recovery_frame", &self.is_recovery_frame)
             .field("pts", &self.pts)
             .field("dts", &self.dts)
             .field("stats", &self.stats)
@@ -646,6 +755,7 @@ impl Clone for EncodedPacket {
         Self {
             data: self.data.clone(),
             frame_type: self.frame_type,
+            is_recovery_frame: self.is_recovery_frame,
             pts: self.pts,
             dts: self.dts,
             stats: self.stats,
@@ -765,6 +875,46 @@ mod tests {
         use super::*;
 
         #[test]
+        fn a_change_keeps_the_mode_and_stays_below_the_peak() {
+            let cbr = RateControl::Cbr { bitrate: 8_000_000 };
+            let vbr = RateControl::Vbr {
+                target: 6_000_000,
+                max: 8_000_000,
+            };
+            let cqp = RateControl::Cqp { qp: 26 };
+
+            assert!(
+                RateControl::Cbr { bitrate: 2_000_000 }
+                    .check_change_from(cbr)
+                    .is_ok()
+            );
+            assert!(cbr.check_change_from(cbr).is_ok());
+            assert!(
+                RateControl::Cbr { bitrate: 8_000_001 }
+                    .check_change_from(cbr)
+                    .is_err()
+            );
+
+            let lower = RateControl::Vbr {
+                target: 1_000_000,
+                max: 2_000_000,
+            };
+            assert!(lower.check_change_from(vbr).is_ok());
+            let above = RateControl::Vbr {
+                target: 6_000_000,
+                max: 9_000_000,
+            };
+            assert!(above.check_change_from(vbr).is_err());
+
+            assert!(RateControl::Cqp { qp: 40 }.check_change_from(cqp).is_ok());
+
+            assert!(cbr.check_change_from(vbr).is_err());
+            assert!(vbr.check_change_from(cbr).is_err());
+            assert!(cqp.check_change_from(cbr).is_err());
+            assert!(cbr.check_change_from(cqp).is_err());
+        }
+
+        #[test]
         fn defaults_are_a_constant_quantizer() {
             assert_eq!(
                 RateControl::default_for(Codec::H264),
@@ -818,6 +968,14 @@ mod tests {
             assert_eq!(config.gop_size, 30);
             assert_eq!(config.frame_rate.numerator, 30);
             assert_eq!(config.frame_rate.denominator, 1);
+            // The fastest level, for the lowest latency.
+            assert_eq!(config.quality_level, 0);
+        }
+
+        #[test]
+        fn test_with_quality_level() {
+            let config = EncodeConfig::av1(1920, 1080).with_quality_level(6);
+            assert_eq!(config.quality_level, 6);
         }
 
         #[test]
@@ -952,6 +1110,7 @@ mod tests {
             let mut packet = EncodedPacket {
                 data: vec![0x00, 0x00, 0x00, 0x01, 0x67],
                 frame_type: FrameType::Idr,
+                is_recovery_frame: false,
                 pts: 0,
                 dts: 0,
                 stats: EncodedPacketStats::default(),

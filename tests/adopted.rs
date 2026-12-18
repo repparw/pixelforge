@@ -12,15 +12,15 @@ use ash::vk;
 use ash::vk::TaggedStructure;
 #[allow(dead_code)]
 mod common;
+use common::decode_stream;
 use common::source::create_src_image;
-use common::{Readback, decode_stream};
 
 use pixelforge::decoder::{DecodeConfig, Decoder};
 use pixelforge::encoder::Codec;
 use pixelforge::vulkan::{DeviceQueue, DeviceRequirements, VideoContext, VideoContextBuilder};
 use pixelforge::{
-    ColorSpec, ConversionPreference, EncodeConfig, Encoder, Frame, Handoff, RateControl, RgbFormat,
-    RgbSource, Source, SourceImage, TimelinePoint,
+    BFrameSupport, BitDepth, ChromaFormat, ColorSpec, ConversionPreference, EncodeConfig, Encoder,
+    Frame, Handoff, RateControl, RgbFormat, RgbSource, Source, SourceImage, TimelinePoint,
 };
 
 /// An instance and device the test owns, destroyed on drop after everything
@@ -120,6 +120,36 @@ fn create_app_device(
     if reqs.unified_image_layouts {
         info = info.push(&mut unified);
     }
+    #[cfg(feature = "pyrowave")]
+    let mut float16 = vk::PhysicalDeviceShaderFloat16Int8Features::default()
+        .shader_float16(features.shader_float16);
+    #[cfg(feature = "pyrowave")]
+    let mut storage8 = vk::PhysicalDevice8BitStorageFeatures::default()
+        .storage_buffer8_bit_access(features.storage_buffer8_bit_access);
+    #[cfg(feature = "pyrowave")]
+    let mut storage16 = vk::PhysicalDevice16BitStorageFeatures::default()
+        .storage_buffer16_bit_access(features.storage_buffer16_bit_access);
+    #[cfg(feature = "pyrowave")]
+    let mut subgroup_size = vk::PhysicalDeviceSubgroupSizeControlFeatures::default()
+        .subgroup_size_control(features.subgroup_size_control)
+        .compute_full_subgroups(features.compute_full_subgroups);
+    #[cfg(feature = "pyrowave")]
+    let core = vk::PhysicalDeviceFeatures {
+        shader_int16: features.shader_int16.into(),
+        shader_storage_image_write_without_format: features
+            .shader_storage_image_write_without_format
+            .into(),
+        ..Default::default()
+    };
+    #[cfg(feature = "pyrowave")]
+    if features.shader_float16 {
+        info = info
+            .push(&mut float16)
+            .push(&mut storage8)
+            .push(&mut storage16)
+            .push(&mut subgroup_size)
+            .enabled_features(&core);
+    }
     let device = unsafe { instance.create_device(physical_device, &info, None)? };
     Ok(AppDevice {
         entry,
@@ -143,14 +173,14 @@ fn decode_all(
     context: &VideoContext,
     stream: &[u8],
 ) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
-    let mut readback = Readback::new(context)?;
+    let mut readback = pixelforge::YuvDownloader::new(context)?;
     let mut decoder = Decoder::new(
         context.clone(),
         DecodeConfig::new(Codec::H264).with_byte_stream(),
     )?;
     let mut frames = Vec::new();
     decode_stream(&mut decoder, stream, |frame| {
-        let data = readback.read(&frame)?;
+        let data = readback.download(&frame)?;
         frames.push([data.y, data.uv].concat());
         Ok(())
     })?;
@@ -212,6 +242,54 @@ fn decode_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The owner given to an adopted context lives as long as the context's last
+/// clone, and locking all its queues covers a device-wide wait.
+#[test]
+#[ignore = "requires a Vulkan Video device"]
+fn an_adopted_context_keeps_its_device_owner() -> Result<(), Box<dyn std::error::Error>> {
+    common::init_logging();
+    let own = VideoContextBuilder::new()
+        .enable_validation(validation_requested())
+        .require_decode(Codec::H264)
+        .build()?;
+    let (entry, instance) = instance_1_1()?;
+    let builder = VideoContextBuilder::new().require_decode(Codec::H264);
+    let physical_device = same_gpu(&instance, &own);
+    drop(own);
+    let reqs = builder.device_requirements(&entry, &instance, physical_device)?;
+    let app = std::sync::Arc::new(create_app_device(entry, instance, physical_device, &reqs)?);
+
+    let mut builder = builder
+        .with_decode_queue(spare(&app, reqs.queues.decode.unwrap()))
+        .with_transfer_queue(spare(&app, reqs.queues.transfer))
+        .with_compute_queue(spare(&app, reqs.queues.compute))
+        .with_device_owner(app.clone());
+    if reqs.unified_image_layouts {
+        builder = builder.declare_unified_image_layouts();
+    }
+    let context = builder.build_from_existing(
+        app.entry.clone(),
+        app.instance.clone(),
+        app.physical_device,
+        app.device.clone(),
+    )?;
+    let clone = context.clone();
+    drop(context);
+    assert_eq!(std::sync::Arc::strong_count(&app), 2);
+
+    let queue = clone.transfer_queue();
+    {
+        let _held = clone.lock_all_queues();
+        unsafe { app.device.device_wait_idle()? };
+    }
+    // The guard is gone, so the context's own queue calls run again.
+    unsafe { clone.wait_queue_idle(queue)? };
+
+    drop(clone);
+    assert_eq!(std::sync::Arc::strong_count(&app), 1);
+    Ok(())
+}
+
 const ENCODE_WIDTH: u32 = 320;
 const ENCODE_HEIGHT: u32 = 240;
 const ENCODE_FRAMES: u32 = 8;
@@ -246,13 +324,22 @@ enum Wait {
 /// Encode `ENCODE_FRAMES` RGB frames as H.264 on `context`, the way a capture
 /// pipeline would: the encoder converts each one with the colour converter's
 /// shader, straight into its input image.
-fn encode_all(context: &VideoContext, wait: Wait) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+///
+/// With `b_frames`, some frames are encoded later than they are submitted,
+/// in an order of their own: the submissions and their waits have to hold
+/// for that too.
+fn encode_all(
+    context: &VideoContext,
+    wait: Wait,
+    b_frames: u32,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let device = context.device();
     let mut encoder = Encoder::new(
         context.clone(),
         EncodeConfig::h264(ENCODE_WIDTH, ENCODE_HEIGHT)
             .with_rate_control(RateControl::Cqp { qp: 22 })
             .with_frame_rate(30, 1)
+            .with_b_frames(b_frames)
             .with_source(Source::Rgb(RgbSource::new(
                 RgbFormat::BGRA,
                 ColorSpec::Srgb,
@@ -314,6 +401,8 @@ fn encode_all(context: &VideoContext, wait: Wait) -> Result<Vec<u8>, Box<dyn std
         sources.push(source);
         pending.push(future);
     }
+    // The last B-frames wait for a reference frame that does not come.
+    encoder.flush()?;
     let mut stream = Vec::new();
     for future in pending {
         stream.extend_from_slice(&pollster::block_on(future)?.data);
@@ -323,6 +412,16 @@ fn encode_all(context: &VideoContext, wait: Wait) -> Result<Vec<u8>, Box<dyn std
     drop(images);
     unsafe { device.destroy_semaphore(rendered, None) };
     Ok(stream)
+}
+
+/// The B-frame counts to encode with: none, and two where the device can.
+fn b_frame_counts(context: &VideoContext) -> Vec<u32> {
+    let support = context.supports_b_frames(Codec::H264, ChromaFormat::Yuv420, BitDepth::Eight);
+    if support == BFrameSupport::None {
+        vec![0]
+    } else {
+        vec![0, 2]
+    }
 }
 
 /// Luma PSNR between two NV12 frames of the encode size.
@@ -350,7 +449,12 @@ fn encode_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
         .require_encode(Codec::H264)
         .require_decode(Codec::H264)
         .build()?;
-    let expected = encode_all(&own, Wait::Cpu)?;
+    // Without B-frames, and with them where the device has them.
+    let b_frame_counts = b_frame_counts(&own);
+    let mut expected = Vec::new();
+    for &b_frames in &b_frame_counts {
+        expected.push(encode_all(&own, Wait::Cpu, b_frames)?);
+    }
 
     let (entry, instance) = instance_1_1()?;
     let builder = VideoContextBuilder::new().require_encode(Codec::H264);
@@ -371,7 +475,10 @@ fn encode_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
             app.physical_device,
             app.device.clone(),
         )?;
-    let actual = encode_all(&context, Wait::Gpu)?;
+    let mut actual = Vec::new();
+    for &b_frames in &b_frame_counts {
+        actual.push(encode_all(&context, Wait::Gpu, b_frames)?);
+    }
     drop(context);
 
     // Both streams decoded by the same decoder, so any difference is the
@@ -380,25 +487,28 @@ fn encode_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
     // below the floor here. The floor is not equality because not every
     // encoder is reproducible: RADV gives bit-identical streams, while ANV has
     // been seen as low as 47 dB between two runs of the same synchronous path.
-    let expected_frames = decode_all(&own, &expected)?;
-    let actual_frames = decode_all(&own, &actual)?;
-    assert_eq!(actual_frames.len(), ENCODE_FRAMES as usize, "frame count");
-    assert_eq!(expected_frames.len(), actual_frames.len(), "frame count");
-    let psnrs: Vec<f64> = actual_frames
-        .iter()
-        .zip(&expected_frames)
-        .map(|(a, e)| luma_psnr(a, e))
-        .collect();
-    println!(
-        "adopted vs own encode, luma PSNR per frame: {:?}; streams bit-identical: {}",
-        psnrs,
-        actual == expected
-    );
-    for (i, psnr) in psnrs.iter().enumerate() {
-        assert!(
-            *psnr >= 40.0,
-            "frame {i}: {psnr:.2} dB against the own-context encode"
+    for ((expected, actual), b_frames) in expected.iter().zip(&actual).zip(&b_frame_counts) {
+        let expected_frames = decode_all(&own, expected)?;
+        let actual_frames = decode_all(&own, actual)?;
+        assert_eq!(actual_frames.len(), ENCODE_FRAMES as usize, "frame count");
+        assert_eq!(expected_frames.len(), actual_frames.len(), "frame count");
+        let psnrs: Vec<f64> = actual_frames
+            .iter()
+            .zip(&expected_frames)
+            .map(|(a, e)| luma_psnr(a, e))
+            .collect();
+        println!(
+            "adopted vs own encode, {b_frames} B-frames, luma PSNR per frame: {:?}; streams \
+             bit-identical: {}",
+            psnrs,
+            actual == expected
         );
+        for (i, psnr) in psnrs.iter().enumerate() {
+            assert!(
+                *psnr >= 40.0,
+                "{b_frames} B-frames, frame {i}: {psnr:.2} dB against the own-context encode"
+            );
+        }
     }
     Ok(())
 }
@@ -448,12 +558,108 @@ fn encode_and_decode_on_one_adopted_device() -> Result<(), Box<dyn std::error::E
         app.physical_device,
         app.device.clone(),
     )?;
-    let stream = encode_all(&context, Wait::Gpu)?;
+    let b_frames = *b_frame_counts(&own).last().expect("never empty");
+    let stream = encode_all(&context, Wait::Gpu, b_frames)?;
     let actual = decode_all(&context, &stream)?;
     drop(context);
 
     let expected = decode_all(&own, &stream)?;
     assert_eq!(actual.len(), ENCODE_FRAMES as usize, "frame count");
     assert!(actual == expected, "the adopted decode differs");
+    Ok(())
+}
+
+/// PyroWave alone on a Vulkan 1.1 device: no codec, so no video queue, and
+/// every feature from the requirements. The frames must be the same bytes as
+/// on a context pixelforge made itself, since it is the same GPU running the
+/// same shaders.
+#[cfg(feature = "pyrowave")]
+#[test]
+#[ignore = "requires a device that runs PyroWave"]
+fn pyrowave_on_a_vulkan_1_1_device() -> Result<(), Box<dyn std::error::Error>> {
+    use pixelforge::pyrowave::{
+        PyroWaveChroma, PyroWaveConfig, PyroWaveDecoder, PyroWaveEncoder, PyroWavePlaneFormat,
+        PyroWavePlanes,
+    };
+
+    common::init_logging();
+    let own = VideoContextBuilder::new()
+        .require_pyrowave()
+        .enable_validation(validation_requested())
+        .build()?;
+    let (entry, instance) = instance_1_1()?;
+    let physical_device = same_gpu(&instance, &own);
+    let builder = VideoContextBuilder::new().require_pyrowave();
+    let reqs = builder.device_requirements(&entry, &instance, physical_device)?;
+    assert!(reqs.queues.encode.is_none() && reqs.queues.decode.is_none());
+    assert!(!reqs.extensions.contains(&ash::khr::video_queue::NAME));
+    let app = create_app_device(entry, instance, physical_device, &reqs)?;
+    let adopted = builder.build_from_existing(
+        app.entry.clone(),
+        app.instance.clone(),
+        app.physical_device,
+        app.device.clone(),
+    )?;
+    assert!(adopted.supports_pyrowave());
+    // DMA-BUF input works there as on a context pixelforge made.
+    #[cfg(feature = "dmabuf")]
+    {
+        let config = PyroWaveConfig::new(640, 360, PyroWaveChroma::Yuv420);
+        let own_format = PyroWaveEncoder::new(own.clone(), config)?.dmabuf_format();
+        let adopted_format = PyroWaveEncoder::new(adopted.clone(), config)?.dmabuf_format();
+        assert_eq!(own_format.is_ok(), adopted_format.is_ok());
+        if let (Ok(own), Ok(adopted)) = (own_format, adopted_format) {
+            assert_eq!(own.modifiers.len(), adopted.modifiers.len());
+        }
+    }
+
+    let (width, height, chroma) = (640, 360, PyroWaveChroma::Yuv420);
+    let format = PyroWavePlaneFormat::Unorm8;
+    let frame: Vec<u8> = (0..width * height * 3 / 2)
+        .map(|i| ((i % width) ^ (i / width)) as u8)
+        .collect();
+    let run = |context: &VideoContext| -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+        let mut planes = PyroWavePlanes::new(context, width, height, chroma, format)?;
+        planes.upload(&frame)?;
+        let mut encoder =
+            PyroWaveEncoder::new(context.clone(), PyroWaveConfig::new(width, height, chroma))?;
+        let encoded = encoder.encode_planes(&planes)?;
+        let mut decoder = PyroWaveDecoder::new(context.clone(), width, height, chroma, format)?;
+        decoder.push_packet(encoded.data())?;
+        let decoded = decoder.decode()?.download()?;
+        Ok((encoded.into_data(), decoded))
+    };
+    let (own_frame, own_decoded) = run(&own)?;
+    let (adopted_frame, adopted_decoded) = run(&adopted)?;
+    assert_eq!(own_frame, adopted_frame);
+    assert_eq!(own_decoded, adopted_decoded);
+
+    // Through the shared Decoder, as two-plane 4:4:4 frames, which need the
+    // YCbCr features the requirements ask for.
+    assert!(reqs.features.sampler_ycbcr_conversion);
+    if reqs.features.ycbcr_2plane_444_formats {
+        let chroma = PyroWaveChroma::Yuv444;
+        let frame444: Vec<u8> = (0..width * height * 3).map(|i| (i % 253) as u8).collect();
+        let decode444 = |context: &VideoContext| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            let mut planes = PyroWavePlanes::new(context, width, height, chroma, format)?;
+            planes.upload(&frame444)?;
+            let mut encoder =
+                PyroWaveEncoder::new(context.clone(), PyroWaveConfig::new(width, height, chroma))?;
+            let encoded = encoder.encode_planes(&planes)?;
+            let mut decoder = pixelforge::decoder::Decoder::new_pyrowave(
+                context.clone(),
+                pixelforge::pyrowave::PyroWaveDecodeConfig::default(),
+            )?;
+            decoder.decode(encoded.data(), 0)?;
+            let pixelforge::decoder::FramePoll::Frame(frame) = decoder.try_next_frame()? else {
+                return Err("no frame".into());
+            };
+            let downloaded = pixelforge::YuvDownloader::new(context)?.download(&frame)?;
+            Ok([downloaded.y, downloaded.uv].concat())
+        };
+        assert_eq!(decode444(&own)?, decode444(&adopted)?);
+    }
+    drop(adopted);
+    drop(app);
     Ok(())
 }

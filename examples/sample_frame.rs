@@ -26,12 +26,9 @@ use std::fs::File;
 use std::io::Write;
 
 use ash::vk::{self, TaggedStructure as _};
-use pixelforge::decoder::{DecodedFrame, Decoder};
+use pixelforge::Codec;
+use pixelforge::decoder::{DecodeConfig, DecodedFrame, Decoder, FramePoll};
 use pixelforge::vulkan::{VideoContext, VideoContextBuilder};
-
-#[allow(dead_code)]
-mod common;
-use common::decode_input;
 
 const SHADER: &[u8] = include_bytes!("shader/sample_frame.spv");
 
@@ -40,18 +37,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut args = std::env::args().skip(1);
     let input_path = args.next().unwrap_or_else(|| {
-        eprintln!("usage: sample_frame <input.264|.265|.obu|.ivf> [output.rgba]");
+        eprintln!("usage: sample_frame <input.264|.265|.obu|.pwv> [output.rgba]");
         std::process::exit(1);
     });
     let output_path = args.next();
-    let (codec, input) = common::open_input(&input_path)?;
+    // PyroWave (`.pwv`, with the `pyrowave` feature) decodes through the same
+    // Decoder into the same kind of frames; only the set-up differs.
+    let pyrowave = input_path.ends_with(".pwv");
+    let codec = match input_path.rsplit('.').next() {
+        Some("264") => Codec::H264,
+        Some("265") => Codec::H265,
+        Some("obu") => Codec::AV1,
+        Some("pwv") if cfg!(feature = "pyrowave") => Codec::H264,
+        _ => return Err(format!("unknown stream extension in {input_path:?}").into()),
+    };
+    let stream = std::fs::read(&input_path)?;
 
     let validation = std::env::var("PIXELFORGE_VALIDATION").is_ok();
-    let context = VideoContextBuilder::new()
+    let mut builder = VideoContextBuilder::new()
         .app_name("pixelforge-sample")
-        .require_decode(codec)
-        .enable_validation(validation)
-        .build()?;
+        .enable_validation(validation);
+    builder = if pyrowave {
+        pyrowave_context(builder)
+    } else {
+        builder.require_decode(codec)
+    };
+    let context = builder.build()?;
 
     println!(
         "Device: {}",
@@ -63,20 +74,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // picture's sharing set. Without this, sampling a decoded image from a
     // family the decoder did not share with is undefined.
     let consumer_family = context.compute_queue_family();
-    let config = common::decode_config(codec, &input)
-        .with_output_depth(8)
+    let config = DecodeConfig::new(codec)
+        .with_byte_stream()
         .with_consumer_queue_family(consumer_family);
 
     let mut output = output_path.as_ref().map(File::create).transpose()?;
     // Built lazily: the picture format is only known once the stream's first
     // parameter set has been parsed, and the ycbcr conversion depends on it.
     let mut sampler: Option<Sampler> = None;
-    let mut decoder = Decoder::new(context.clone(), config)?;
+    let mut decoder = if pyrowave {
+        pyrowave_decoder(&context, consumer_family)?
+    } else {
+        Decoder::new(context.clone(), config)?
+    };
+    // A video stream in chunks the decoder frames itself; PyroWave a frame
+    // at a time, from its PWV1 file.
+    let pieces: Vec<&[u8]> = if pyrowave {
+        pwv_frames(&stream)?
+    } else {
+        stream.chunks(64 * 1024).collect()
+    };
 
     let mut count = 0usize;
     let start = std::time::Instant::now();
 
-    decode_input(&mut decoder, &input, |frame| {
+    let mut on_frame = |frame: DecodedFrame| -> Result<(), Box<dyn std::error::Error>> {
         let sampler = match &mut sampler {
             Some(s) => s,
             none => none.insert(Sampler::new(&context, consumer_family, &frame)?),
@@ -87,7 +109,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         count += 1;
         Ok(())
-    })?;
+    };
+    for (index, piece) in pieces.into_iter().enumerate() {
+        decoder.decode(piece, index as u64)?;
+        while let FramePoll::Frame(frame) = decoder.try_next_frame()? {
+            on_frame(frame)?;
+        }
+    }
+    decoder.finish()?;
+    while let Some(frame) = pollster::block_on(decoder.next_frame())? {
+        on_frame(frame)?;
+    }
+    drop(on_frame);
 
     let elapsed = start.elapsed();
     println!(
@@ -104,6 +137,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(sampler);
     drop(decoder);
     Ok(())
+}
+
+#[cfg(feature = "pyrowave")]
+fn pyrowave_context(builder: VideoContextBuilder) -> VideoContextBuilder {
+    builder.require_pyrowave()
+}
+
+#[cfg(feature = "pyrowave")]
+fn pyrowave_decoder(
+    context: &VideoContext,
+    consumer_family: u32,
+) -> Result<Decoder, Box<dyn std::error::Error>> {
+    let config = pixelforge::pyrowave::PyroWaveDecodeConfig::default()
+        .with_consumer_queue_family(consumer_family);
+    Ok(Decoder::new_pyrowave(context.clone(), config)?)
+}
+
+#[cfg(not(feature = "pyrowave"))]
+fn pyrowave_context(builder: VideoContextBuilder) -> VideoContextBuilder {
+    builder
+}
+
+#[cfg(not(feature = "pyrowave"))]
+fn pyrowave_decoder(_: &VideoContext, _: u32) -> Result<Decoder, Box<dyn std::error::Error>> {
+    Err("PyroWave needs the pyrowave feature".into())
+}
+
+/// The frames of a PyroWave `PWV1` file: a 24-byte header, then each frame
+/// behind its size as a little-endian u32.
+fn pwv_frames(data: &[u8]) -> Result<Vec<&[u8]>, Box<dyn std::error::Error>> {
+    if data.get(..4) != Some(b"PWV1".as_slice()) {
+        return Err("not a PWV1 file".into());
+    }
+    let mut frames = Vec::new();
+    let mut pos = 24;
+    while pos + 4 <= data.len() {
+        let size = u32::from_le_bytes(data[pos..pos + 4].try_into()?) as usize;
+        frames.push(data.get(pos + 4..pos + 4 + size).ok_or("truncated frame")?);
+        pos += 4 + size;
+    }
+    Ok(frames)
 }
 
 /// How many descriptors one combined image sampler of `format` costs.
@@ -173,7 +247,7 @@ impl Sampler {
         frame: &DecodedFrame,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let device = context.device().clone();
-        let format = frame.chroma_format;
+        let format = frame.chroma_format();
         let _ = format;
         let picture_format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 
@@ -186,7 +260,7 @@ impl Sampler {
             device.create_sampler_ycbcr_conversion(
                 &vk::SamplerYcbcrConversionCreateInfo::default()
                     .format(picture_format)
-                    .ycbcr_model(if frame.height <= 576 {
+                    .ycbcr_model(if frame.height() <= 576 {
                         vk::SamplerYcbcrModelConversion::YCBCR_601
                     } else {
                         vk::SamplerYcbcrModelConversion::YCBCR_709
@@ -347,8 +421,8 @@ impl Sampler {
             staging: vk::Buffer::null(),
             staging_memory: vk::DeviceMemory::null(),
             frame_views: std::collections::HashMap::new(),
-            width: frame.width,
-            height: frame.height,
+            width: frame.width(),
+            height: frame.height(),
             format: picture_format,
             target_initialised: false,
         };
@@ -383,10 +457,10 @@ impl Sampler {
         unsafe { device.update_descriptor_sets(&writes, &[]) };
 
         let mut push = [0u32; 4];
-        push[0] = frame.width;
-        push[1] = frame.height;
-        push[2] = frame.coded_width;
-        push[3] = frame.coded_height;
+        push[0] = frame.width();
+        push[1] = frame.height();
+        push[2] = frame.coded_width();
+        push[3] = frame.coded_height();
 
         unsafe {
             device
@@ -402,23 +476,23 @@ impl Sampler {
             // decoder is still using it as a reference. Only the frame's own
             // planes need a barrier if it came from the copying fallback.
             let mut barriers = Vec::new();
-            if frame.layout != vk::ImageLayout::GENERAL {
+            if frame.layout() != vk::ImageLayout::GENERAL {
                 barriers.push(
                     vk::ImageMemoryBarrier2::default()
                         .src_stage_mask(vk::PipelineStageFlags2::NONE)
                         .src_access_mask(vk::AccessFlags2::NONE)
                         .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                         .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
-                        .old_layout(frame.layout)
+                        .old_layout(frame.layout())
                         .new_layout(vk::ImageLayout::GENERAL)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(frame.image)
+                        .image(frame.image())
                         .subresource_range(vk::ImageSubresourceRange {
                             aspect_mask: vk::ImageAspectFlags::COLOR,
                             base_mip_level: 0,
                             level_count: 1,
-                            base_array_layer: frame.array_layer,
+                            base_array_layer: frame.array_layer(),
                             layer_count: 1,
                         }),
                 );
@@ -474,8 +548,8 @@ impl Sampler {
             );
             device.cmd_dispatch(
                 self.command_buffer,
-                frame.width.div_ceil(8),
-                frame.height.div_ceil(8),
+                frame.width().div_ceil(8),
+                frame.height().div_ceil(8),
                 1,
             );
 
@@ -529,7 +603,7 @@ impl Sampler {
             device.end_command_buffer(self.command_buffer)?;
             let buffers = [self.command_buffer];
             device.reset_fences(&[self.fence])?;
-            device.queue_submit(
+            self.context.submit(
                 self.queue,
                 &[vk::SubmitInfo::default().command_buffers(&buffers)],
                 self.fence,
@@ -558,7 +632,7 @@ impl Sampler {
     /// frame has to be prepared to be resized. Cached views go too: they belong
     /// to images the decoder has moved on from.
     fn resize_for(&mut self, frame: &DecodedFrame) -> Result<(), Box<dyn std::error::Error>> {
-        if self.width == frame.width && self.height == frame.height {
+        if self.width == frame.width() && self.height == frame.height() {
             return Ok(());
         }
         unsafe {
@@ -573,8 +647,8 @@ impl Sampler {
             self.device.destroy_image(self.target, None);
             self.device.free_memory(self.target_memory, None);
         }
-        self.width = frame.width;
-        self.height = frame.height;
+        self.width = frame.width();
+        self.height = frame.height();
         self.target_initialised = false;
         self.create_target()
     }
@@ -589,9 +663,9 @@ impl Sampler {
         // Keyed on the generation as well as the handle: a rebuilt session
         // destroys its images and drivers reuse handles.
         let key = (
-            frame.generation,
-            ash::vk::Handle::as_raw(frame.image),
-            frame.array_layer,
+            frame.generation(),
+            ash::vk::Handle::as_raw(frame.image()),
+            frame.array_layer(),
         );
         if let Some(view) = self.frame_views.get(&key) {
             return Ok(*view);
@@ -602,14 +676,14 @@ impl Sampler {
             self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .push(&mut conversion_info)
-                    .image(frame.image)
+                    .image(frame.image())
                     .view_type(vk::ImageViewType::TYPE_2D)
                     .format(self.format)
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         base_mip_level: 0,
                         level_count: 1,
-                        base_array_layer: frame.array_layer,
+                        base_array_layer: frame.array_layer(),
                         layer_count: 1,
                     }),
                 None,

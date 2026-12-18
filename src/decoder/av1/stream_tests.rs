@@ -20,6 +20,8 @@
 //! | `aom_10bit`       | 10-bit Main profile                                    |
 //! | `aom_grain`       | film grain (libaom denoiser)                           |
 //! | `svt_grain`       | SVT-AV1 with film grain, `update_grain = 0` reuse      |
+//! | `svt_hier`        | SVT-AV1 random access, three hierarchical levels of    |
+//! |                   | hidden frames                                          |
 //! | `aom_errres`      | error resilient frames, frame ids, `ref_order_hint`,   |
 //! |                   | S-frames                                               |
 //! | `aom_superres`    | superres                                               |
@@ -50,13 +52,14 @@ macro_rules! fixture {
     };
 }
 
-const FIXTURES: [(&str, &[u8], &str); 10] = [
+const FIXTURES: [(&str, &[u8], &str); 11] = [
     fixture!("aom_altref"),
     fixture!("aom_tiles"),
     fixture!("aom_tilegroups"),
     fixture!("aom_10bit"),
     fixture!("aom_grain"),
     fixture!("svt_grain"),
+    fixture!("svt_hier"),
     fixture!("aom_errres"),
     fixture!("aom_superres"),
     fixture!("aom_resize"),
@@ -618,4 +621,37 @@ fn corrupt_streams_do_not_panic() {
             }
         }
     }
+}
+
+#[test]
+fn reset_keeps_sequence_header_and_forgets_references() {
+    let data = fixture("aom_altref");
+    let starts = temporal_unit_starts(data).unwrap();
+    let mut parser = Av1Parser::new();
+    let mut keyframe = None;
+    for obu in iter_obus(&data[..starts[1]]) {
+        let obu = obu.unwrap();
+        if let Some(Av1Event::Frame(_)) = parser.parse_obu(&obu).unwrap() {
+            keyframe = Some(obu);
+            parser.commit_frame(Some(0)).unwrap();
+        }
+    }
+    let keyframe = keyframe.unwrap();
+    assert!(parser.refs().dpb_slot_in_use(0));
+
+    parser.reset();
+    assert!(parser.sequence_header().is_some());
+    assert_eq!(*parser.refs(), Default::default());
+    assert!(iter_obus(&data[starts[1]..starts[2]]).any(|obu| {
+        matches!(
+            parser.parse_obu(&obu.unwrap()).unwrap(),
+            Some(Av1Event::MissingReferences(_))
+        )
+    }));
+    assert!(matches!(
+        parser.parse_obu(&keyframe).unwrap(),
+        Some(Av1Event::Frame(_))
+    ));
+    parser.commit_frame(Some(1)).unwrap();
+    assert!(parser.refs().dpb_slot_in_use(1));
 }

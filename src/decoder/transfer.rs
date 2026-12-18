@@ -24,8 +24,10 @@ impl DecoderCommon {
     /// transfer queue, because a dedicated video decode queue need not support
     /// transfer operations, and waits on the decode's timeline value rather than
     /// a fence. A semaphore wait makes the decode's writes available and
-    /// visible, so `NONE` remains a correct source scope, and the DPB image is
-    /// created with concurrent sharing between the two families so no ownership
+    /// visible, but a layout transition must also be ordered in execution, so
+    /// the barriers use `COPY`, the semaphores' stage: each transition then
+    /// comes after the wait and before the signal. The DPB image is created
+    /// with concurrent sharing between the two families so no ownership
     /// transfer is needed.
     ///
     /// The source's layout is restored afterward so a DPB image stays usable as
@@ -33,6 +35,11 @@ impl DecoderCommon {
     /// what the frame reports as its layout, so a consumer knows to transition
     /// it before reading.
     pub fn record_picture_copy(&self, frame: &DecodedPicture, dst_image: vk::Image) -> Result<()> {
+        // A picture that decoded something has waited for its slot already
+        // (`begin_decode_commands`). One that decoded nothing, such as an AV1
+        // `show_existing_frame`, has not, and the slot's previous copy may
+        // still be running.
+        self.pipeline.wait_current_free();
         let command_buffer = self.pipeline.current().transfer_command_buffer;
         let base_layer = frame.array_layer;
         let device = self.context.device().clone();
@@ -67,7 +74,7 @@ impl DecoderCommon {
 
         let to_transfer = [
             vk::ImageMemoryBarrier2 {
-                src_stage_mask: vk::PipelineStageFlags2::NONE,
+                src_stage_mask: vk::PipelineStageFlags2::COPY,
                 src_access_mask: vk::AccessFlags2::NONE,
                 dst_stage_mask: vk::PipelineStageFlags2::COPY,
                 dst_access_mask: vk::AccessFlags2::TRANSFER_READ,
@@ -76,7 +83,7 @@ impl DecoderCommon {
                 ..range(frame.image, base_layer)
             },
             vk::ImageMemoryBarrier2 {
-                src_stage_mask: vk::PipelineStageFlags2::NONE,
+                src_stage_mask: vk::PipelineStageFlags2::COPY,
                 src_access_mask: vk::AccessFlags2::NONE,
                 dst_stage_mask: vk::PipelineStageFlags2::COPY,
                 dst_access_mask: vk::AccessFlags2::TRANSFER_WRITE,
@@ -137,7 +144,7 @@ impl DecoderCommon {
         let restore = [vk::ImageMemoryBarrier2 {
             src_stage_mask: vk::PipelineStageFlags2::COPY,
             src_access_mask: vk::AccessFlags2::TRANSFER_READ,
-            dst_stage_mask: vk::PipelineStageFlags2::NONE,
+            dst_stage_mask: vk::PipelineStageFlags2::COPY,
             dst_access_mask: vk::AccessFlags2::NONE,
             old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             new_layout: frame.layout,
@@ -151,9 +158,7 @@ impl DecoderCommon {
 
     /// Submit the recorded reorder copy without waiting for it.
     pub fn submit_copy(&mut self) -> Result<()> {
-        let device = self.context.device().clone();
         let queue = self.transfer_queue;
-        self.pipeline
-            .submit_copy(&device, self.context.sync2(), queue)
+        self.pipeline.submit_copy(&self.context, queue)
     }
 }
