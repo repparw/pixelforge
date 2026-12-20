@@ -711,6 +711,22 @@ pub struct EncodedPacketStats {
 }
 
 /// Encoded video packet.
+///
+/// Packets returned by an [`Encoder`] hold a handle to the encoder's internal
+/// bitstream buffer pool and recycle [`data`](Self::data) when dropped.
+///
+/// # Buffer recycling and migration
+///
+/// - Because `EncodedPacket` implements [`Drop`], moving `packet.data` out of
+///   the struct directly (for example `stream.extend(packet.data)`) fails to
+///   compile with `E0509`. Borrow `&packet.data` (for example
+///   `stream.extend_from_slice(&packet.data)`) so the buffer is returned to
+///   the pool on drop, or call [`EncodedPacket::into_data`] to take ownership
+///   of the `Vec<u8>` without cloning (opting that buffer out of recycling).
+/// - Because `EncodedPacket` holds a private pool handle, downstream struct
+///   literals and struct update syntax (`EncodedPacket { ..packet }`) are not
+///   supported. Construct packets with [`EncodedPacket::new`] and update public
+///   fields directly instead.
 pub struct EncodedPacket {
     /// Encoded bitstream data.
     pub data: Vec<u8>,
@@ -773,6 +789,38 @@ impl Drop for EncodedPacket {
 }
 
 impl EncodedPacket {
+    /// Create a packet with the given bitstream data, frame type, and
+    /// timestamps.
+    ///
+    /// Packets constructed this way are not associated with an encoder buffer
+    /// pool, so dropping them frees `data` normally. Optional fields
+    /// ([`is_recovery_frame`](Self::is_recovery_frame) and
+    /// [`stats`](Self::stats)) default to `false` and
+    /// [`EncodedPacketStats::default`] and can be modified directly.
+    ///
+    /// ```
+    /// use pixelforge::{EncodedPacket, FrameType};
+    ///
+    /// let mut packet = EncodedPacket::new(vec![0x00, 0x00, 0x00, 0x01, 0x67], FrameType::Idr, 0, 0);
+    /// assert!(packet.is_key_frame());
+    /// packet.frame_type = FrameType::P;
+    /// assert!(!packet.is_key_frame());
+    ///
+    /// let bytes = packet.into_data();
+    /// assert_eq!(bytes.len(), 5);
+    /// ```
+    pub fn new(data: Vec<u8>, frame_type: FrameType, pts: u64, dts: i64) -> Self {
+        Self {
+            data,
+            frame_type,
+            is_recovery_frame: false,
+            pts,
+            dts,
+            stats: EncodedPacketStats::default(),
+            buffer_pool: None,
+        }
+    }
+
     /// Whether a decoder can start at this packet: an IDR frame.
     pub fn is_key_frame(&self) -> bool {
         self.frame_type == FrameType::Idr
@@ -780,7 +828,11 @@ impl EncodedPacket {
 
     /// Consume the packet and return its owned bitstream buffer without
     /// returning it to the encoder's buffer pool.
+    ///
+    /// Prefer borrowing `&packet.data` when ownership is not needed so the
+    /// buffer can be recycled across frames.
     pub fn into_data(mut self) -> Vec<u8> {
+        self.buffer_pool = None;
         std::mem::take(&mut self.data)
     }
 }
@@ -1107,21 +1159,20 @@ mod tests {
 
         #[test]
         fn test_packet_creation() {
-            let mut packet = EncodedPacket {
-                data: vec![0x00, 0x00, 0x00, 0x01, 0x67],
-                frame_type: FrameType::Idr,
-                is_recovery_frame: false,
-                pts: 0,
-                dts: 0,
-                stats: EncodedPacketStats::default(),
-                buffer_pool: None,
-            };
+            let mut packet =
+                EncodedPacket::new(vec![0x00, 0x00, 0x00, 0x01, 0x67], FrameType::Idr, 0, 0);
 
             assert!(packet.is_key_frame());
+            assert!(!packet.is_recovery_frame);
             assert_eq!(packet.data.len(), 5);
+            assert_eq!(packet.pts, 0);
+            assert_eq!(packet.dts, 0);
 
             packet.frame_type = FrameType::P;
             assert!(!packet.is_key_frame());
+
+            let owned = packet.into_data();
+            assert_eq!(owned, vec![0x00, 0x00, 0x00, 0x01, 0x67]);
         }
     }
 

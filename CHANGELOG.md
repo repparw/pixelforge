@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Add `EncodedPacket::new` to construct packets outside the crate without struct literals.
+- Add `EncodedPacket::into_data` to take ownership of a packet's bitstream `Vec<u8>` without cloning (opting that buffer out of recycling).
+
+### Changed
+
+- **Breaking:** `EncodedPacket` now implements `Drop` to recycle its bitstream `Vec<u8>` back into the encoder's buffer pool across frames. Callers that moved `packet.data` out directly (e.g. `stream.extend(packet.data)`, which now fails with `E0509`) should borrow `&packet.data` (e.g. `stream.extend_from_slice(&packet.data)`) to benefit from recycling, or call `packet.into_data()` when owned `Vec<u8>` transfer is required.
+- **Breaking:** `EncodedPacket` now carries a private buffer-pool handle, so downstream struct literals and struct update syntax (`EncodedPacket { ..packet }`) no longer compile. Construct packets with `EncodedPacket::new(...)` and mutate public fields (or `clone()`) instead.
+
 ## [0.15.0] - 03-12-2026
 
 ### Added
