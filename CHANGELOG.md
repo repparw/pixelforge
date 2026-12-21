@@ -17,6 +17,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `EncodedPacket` now implements `Drop` to recycle its bitstream `Vec<u8>` back into the encoder's buffer pool across frames. Callers that moved `packet.data` out directly (e.g. `stream.extend(packet.data)`, which now fails with `E0509`) should borrow `&packet.data` (e.g. `stream.extend_from_slice(&packet.data)`) to benefit from recycling, or call `packet.into_data()` when owned `Vec<u8>` transfer is required.
 - **Breaking:** `EncodedPacket` now carries a private buffer-pool handle, so downstream struct literals and struct update syntax (`EncodedPacket { ..packet }`) no longer compile. Construct packets with `EncodedPacket::new(...)` and mutate public fields (or `clone()`) instead.
 
+## [0.16.0] - 20-12-2026
+
+### Added
+
+- Add HLG output with `StreamColor::Hlg` and `ColorSpec::Bt2020Hlg`: the colour converter turns SDR, linear and PQ sources into HLG for a 1000 nit display. PyroWave encodes it with `PyroWaveColor::HLG`.
+- Add acknowledged references (Moonlight's "LTR frames") with `EncodeConfig::with_acknowledged_references` and `Encoder::acknowledge_reference`: after a loss that covers the whole reference window, the encoder recovers from the newest acknowledged frame instead of sending an IDR. It takes two more DPB slots and does not work with B-frames.
+- Add `Encoder::set_frame_rate`, to budget the bitrate for the frame rate a source actually delivers, without a key frame. The stream headers keep the frame rate the encoder was made with.
+- Add scaling of RGB sources of another size with `RgbSource::with_size`: the colour converter keeps the aspect ratio and fills the rest with black. `pixelforge::converter::fit` gives where the picture goes.
+
+### Changed
+
+- New public fields and variants: `EncodeConfig::acknowledged_references`, `EncodedPacket::asks_acknowledgement`, `RgbSource::size`, `PyroWaveColor::hlg_transfer`, `StreamColor::Hlg` and `ColorSpec::Bt2020Hlg`. Build `EncodeConfig` and `RgbSource` with their constructors rather than struct literals.
+- `ColorDescription::is_hdr` is true for HLG as well as PQ.
+
+### Fixed
+
+- Fix H.264 streams that NVIDIA's driver broke after a loss of many references: a slice header now gets at most 7 memory management control operations besides the one that ends the list, and the rest go into the next reference frames.
+- Fix AV1 decoding on devices where the DPB and the output images are distinct.
+- Write the frame rate into the H.264 and H.265 VUI and the H.265 VPS timing info, @KamilPostrozny (#71)
+- Fix the drop order of the encoder's converter, and wait for the device to be idle before it is destroyed, @repparw (#48)
+
 ## [0.15.0] - 03-12-2026
 
 ### Added

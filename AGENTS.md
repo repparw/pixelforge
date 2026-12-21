@@ -91,6 +91,17 @@ Which path a run took is in the debug log (`RUST_LOG=debug`), on the
 `<codec> decode session:` line (for example `H.264 decode session:`) as
 `pinnable=`.
 
+A device decodes either into the DPB slot itself (`coincide=true`) or into
+an output image apart from it (`DPB_AND_OUTPUT_DISTINCT`, which is all RADV
+reports for AV1 on an RX 9060 XT with Mesa 27, issue #70). In the distinct
+case, AV1 gives each slot an output image of its own (`slot_outputs=true`),
+as for film grain, because `show_existing_frame` shows a hidden frame long
+after its decode. NVIDIA (620) reports only
+`COINCIDE` and writes zeros into a distinct output without film grain, so
+that path has never run without film grain there; check it on RADV against
+dav1d (`aom_altref.obu` has hidden frames). On a device that reports both
+modes, `PIXELFORGE_PREFER_DISTINCT_OUTPUT=1` takes the distinct path.
+
 The render path has its own example. `sample_frame` reads decoded frames in a
 compute shader through a sampler-YCbCr conversion, which is the path that never
 copies anything, and writes RGBA:
@@ -186,12 +197,38 @@ PIXELFORGE_MAX_ACTIVE_REFERENCES=1 cargo test --test rfi -- --ignored --nocaptur
 `RUST_LOG=pixelforge::encoder::codec=debug` reports the negotiated window and
 per-frame count, on the `Reference window` line.
 
+Acknowledged references (`EncodeConfig::with_acknowledged_references`,
+`tests/acknowledged.rs`) keep the newest frame the client acknowledged, the
+anchor, outside the window, and recover from it after a loss that covers the
+whole window. The test loses 20 and 80 frames and decodes the stream twice:
+whole, with `-err_detect explode`, and without the lost frames, as a client
+would. Only the second shows the H.264 problem that makes the candidate and
+the anchor long-term references (`MMCO 6` in the candidate's own slice
+header): a decoder that lost frames fills the gap in `frame_num` with frames
+of its own, and its sliding window drops short-term references for them, the
+anchor too. The marking is in the candidate itself because a frame after the
+acknowledgement can be lost as well. The 80-frame loss checks the 16-bit
+H.265 POC: with 8 bits a decoder cannot place the frame after a gap of more
+than 64 frames, and the test fails. The last scenario stops the
+acknowledgements for 300 frames, so the anchor expires, and loses frames
+across frame 512. With an 8-bit `frame_num` H.264 failed there: ffmpeg fills
+at most `max_num_ref_frames` frames of a gap, and across the wrap that gave
+the frames after it a lower POC, so it showed none of them. With
+acknowledged references `frame_num` has 16 bits. The wide-window scenario
+drops more references at once than one H.264 slice header can mark (see
+below).
+
 `tests/rfi.rs` runs each codec without B-frames and with the B-frames the
 device has. It checks each frame's PSNR against the frames before the loss,
 not only the average: a decoder that predicts from other pictures than the
 encoder did loses a few dB from there on, which the average hides. That is
 how the H.264 P-frame after an invalidation was found to predict from the
 lost frames in a decoder (it had MMCO operations and no list modification).
+The H.264 run that loses 10 of 16 references found that NVIDIA's driver
+(620) writes at most 8 MMCO entries, the one that ends the list included,
+and with more leaves that one out: the rest of the slice header is then read
+from the wrong bit. A slice header gets at most 7 besides it
+(`MAX_MARKING_OPERATIONS`); the rest go into the next reference frames.
 
 B-frames (`EncodeConfig::with_b_frames`, `tests/b_frames.rs`, the `_b_frames`
 tests in `tests/roundtrip.rs`) are encoded later than they are submitted. The
