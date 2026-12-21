@@ -971,7 +971,7 @@ impl<C: VideoCodec> CodecEncoder<C> {
             let hidden = self.common.hidden_frames.swap_remove(index);
             let latency = hidden.submitted.elapsed().as_nanos() as u64;
             self.common.pipeline.submit_synthetic(EncodedPacket {
-                data: hidden.show_packet,
+                data: super::BitstreamBuffer::new(hidden.show_packet),
                 frame_type: hidden.frame_type,
                 is_recovery_frame: false,
                 asks_acknowledgement: hidden.asks_acknowledgement,
@@ -982,7 +982,6 @@ impl<C: VideoCodec> CodecEncoder<C> {
                     frame_latency_ns: latency,
                     wall_latency_ns: 0,
                 },
-                buffer_pool: None,
             })?;
             next += 1;
         }

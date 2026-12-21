@@ -9,13 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add `EncodedPacket::new` to construct packets outside the crate without struct literals.
-- Add `EncodedPacket::into_data` to take ownership of a packet's bitstream `Vec<u8>` without cloning (opting that buffer out of recycling).
+- Add `BitstreamBuffer` (re-exported at the crate root), a `Deref<Target = [u8]>` buffer type that returns its backing `Vec<u8>` to the encoder's internal pool on drop, with `BitstreamBuffer::into_vec` and `From<Vec<u8>>` / `From<BitstreamBuffer> for Vec<u8>` conversions.
+- Add `EncodedPacket::new` and `EncodedPacket::into_data` convenience helpers.
 
 ### Changed
 
-- **Breaking:** `EncodedPacket` now implements `Drop` to recycle its bitstream `Vec<u8>` back into the encoder's buffer pool across frames. Callers that moved `packet.data` out directly (e.g. `stream.extend(packet.data)`, which now fails with `E0509`) should borrow `&packet.data` (e.g. `stream.extend_from_slice(&packet.data)`) to benefit from recycling, or call `packet.into_data()` when owned `Vec<u8>` transfer is required.
-- **Breaking:** `EncodedPacket` now carries a private buffer-pool handle, so downstream struct literals and struct update syntax (`EncodedPacket { ..packet }`) no longer compile. Construct packets with `EncodedPacket::new(...)` and mutate public fields (or `clone()`) instead.
+- **Breaking:** `EncodedPacket::data` is now a `BitstreamBuffer` instead of `Vec<u8>`. `EncodedPacket` itself does not implement `Drop` and has no private fields, so moving `packet.data` out of `EncodedPacket` (e.g. into a downstream wrapper struct) succeeds without `E0509` and preserves pool ownership through packetization until the `BitstreamBuffer` is dropped. Callers storing `packet.data` should store `BitstreamBuffer` (which derefs to `&[u8]`) to benefit from recycling, or call `packet.data.into_vec()` / `packet.into_data()` only when an unpooled `Vec<u8>` is required.
 
 ## [0.16.0] - 20-12-2026
 

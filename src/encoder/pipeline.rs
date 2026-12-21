@@ -48,7 +48,7 @@ use crate::encoder::resources::{
     create_image, map_bitstream_buffer, query_timestamp_diff, submit_encode_only,
     wait_and_read_bitstream,
 };
-use crate::encoder::{BitDepth, ChromaFormat, EncodedPacket, FrameType};
+use crate::encoder::{BitDepth, BitstreamBuffer, ChromaFormat, EncodedPacket, FrameType};
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
 use crate::video::TimelineChain;
@@ -861,14 +861,13 @@ fn run_completion_thread(
 
         let packet = match result {
             Ok(()) => Ok(EncodedPacket {
-                data,
+                data: BitstreamBuffer::from_pooled(data, Arc::clone(&buffer_pool)),
                 frame_type: work.metadata.frame_type,
                 is_recovery_frame: work.metadata.is_recovery_frame,
                 asks_acknowledgement: work.metadata.asks_acknowledgement,
                 pts: work.metadata.pts,
                 dts: work.metadata.dts,
                 stats,
-                buffer_pool: Some(Arc::clone(&buffer_pool)),
             }),
             Err(err) => {
                 buffer_pool.recycle(data);
@@ -901,14 +900,13 @@ mod tests {
         }
         data.extend_from_slice(payload);
         EncodedPacket {
-            data,
+            data: BitstreamBuffer::from_pooled(data, Arc::clone(pool)),
             frame_type: FrameType::P,
             is_recovery_frame: false,
             asks_acknowledgement: false,
             pts: 0,
             dts: 0,
             stats: EncodedPacketStats::default(),
-            buffer_pool: Some(Arc::clone(pool)),
         }
     }
 
@@ -928,6 +926,41 @@ mod tests {
         assert_eq!(second.data.capacity(), first_cap);
         assert_eq!(second.data.as_ptr(), first_ptr);
         assert!(second.data.iter().all(|&b| b == 0xAB));
+    }
+
+    #[test]
+    fn moving_packet_data_preserves_pool_ownership_through_packetization() {
+        struct DownstreamPacket {
+            data: BitstreamBuffer,
+            key_frame: bool,
+        }
+
+        let pool = Arc::new(BitstreamBufferPool::new(4, BITSTREAM_POOL_MAX_CAPACITY));
+        let payload = vec![0x5Au8; 312 * 1024];
+
+        let encoded = make_pooled_packet(&pool, None, &payload);
+        let first_ptr = encoded.data.as_ptr();
+        let first_cap = encoded.data.capacity();
+
+        // Moving `encoded.data` out of `EncodedPacket` succeeds (no Drop on
+        // EncodedPacket) and keeps pool ownership alive in `downstream`.
+        let downstream = DownstreamPacket {
+            key_frame: encoded.is_key_frame(),
+            data: encoded.data,
+        };
+        assert!(!downstream.key_frame);
+        // Pool must still be empty while downstream holds the buffer.
+        assert_eq!(pool.buffers.lock().unwrap().len(), 0);
+
+        // Borrow as `&[u8]` for packetization, then drop downstream packet.
+        let slice: &[u8] = &downstream.data;
+        assert_eq!(slice.len(), payload.len());
+        drop(downstream);
+
+        // Dropping the moved BitstreamBuffer returns the allocation to the pool.
+        let reused = pool.acquire();
+        assert_eq!(reused.as_ptr(), first_ptr);
+        assert_eq!(reused.capacity(), first_cap);
     }
 
     #[test]
@@ -954,26 +987,27 @@ mod tests {
     }
 
     #[test]
-    fn replaced_packet_data_and_into_data_work_with_pool() {
+    fn replaced_packet_data_and_into_vec_work_with_pool() {
         let pool = Arc::new(BitstreamBufferPool::new(4, 64 * 1024));
 
-        // Replacing packet.data (as HDR SEI injection does) remains compatible
-        // and recycles the replacement buffer on drop if within the cap.
+        // Replacing `packet.data` (as HDR SEI injection does) immediately
+        // drops the old pooled buffer back into the pool.
         let mut packet = make_pooled_packet(&pool, Some(&[1, 2]), &[3, 4, 5]);
-        let replacement = vec![9u8; 4096];
-        let replacement_ptr = replacement.as_ptr();
-        let replacement_cap = replacement.capacity();
-        packet.data = replacement;
+        let original_ptr = packet.data.as_ptr();
+        let original_cap = packet.data.capacity();
+        packet.data = vec![9u8; 4096].into();
+
+        // The original pooled buffer is already back in the pool even before
+        // `packet` is dropped.
+        let reused = pool.acquire();
+        assert_eq!(reused.as_ptr(), original_ptr);
+        assert_eq!(reused.capacity(), original_cap);
         drop(packet);
 
-        let reused = pool.acquire();
-        assert_eq!(reused.as_ptr(), replacement_ptr);
-        assert_eq!(reused.capacity(), replacement_cap);
-
-        // Taking ownership via into_data leaves a zero-capacity Vec, so Drop
-        // does not push an empty buffer into the pool.
+        // Taking ownership via `into_vec` / `into_data` opts the buffer out of
+        // the pool.
         let packet = make_pooled_packet(&pool, None, &[7u8; 1024]);
-        let owned = packet.into_data();
+        let owned = packet.data.into_vec();
         assert_eq!(owned.len(), 1024);
         assert_eq!(pool.buffers.lock().unwrap().len(), 0);
     }
