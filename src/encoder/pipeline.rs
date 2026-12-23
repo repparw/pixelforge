@@ -34,8 +34,9 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 
@@ -48,7 +49,9 @@ use crate::encoder::resources::{
     create_image, map_bitstream_buffer, query_timestamp_diff, submit_encode_only,
     wait_and_read_bitstream,
 };
-use crate::encoder::{BitDepth, ChromaFormat, EncodedPacket, FrameType};
+use crate::encoder::{
+    BitDepth, BitstreamBuffer, ChromaFormat, EncodedPacket, FrameType, PooledEncodedPacket,
+};
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
 use crate::video::TimelineChain;
@@ -57,14 +60,18 @@ use crate::vulkan::VideoContext;
 /// A handle to one packet of the stream.
 ///
 /// Returned by `Encoder::submit`, one per submitted frame. Awaiting it yields
-/// an [`EncodedPacket`] once the GPU finishes encoding and the completion
-/// thread reads the bitstream back. The futures resolve in the order `submit`
-/// returned them, and the k-th one yields the k-th packet of the stream.
+/// an [`EncodedPacket`] (backed by `Vec<u8>`) once the GPU finishes encoding
+/// and the completion thread reads the bitstream back. Call
+/// [`Self::into_pooled`] to opt into bitstream buffer recycling via
+/// [`PooledEncodeFuture`] / [`PooledEncodedPacket`]. The futures resolve in the
+/// order `submit` returned them, and the k-th one yields the k-th packet of the
+/// stream.
 ///
 /// Dropping the future before it resolves is harmless: the completion thread
 /// still reads the slot back (its send simply finds no receiver) and frees it.
 pub struct EncodeFuture {
-    rx: oneshot::Receiver<Result<EncodedPacket>>,
+    rx: oneshot::Receiver<Result<PooledEncodedPacket>>,
+    pool: Arc<BitstreamBufferPool>,
     released: TimelinePoint,
     /// Added to the packet's timestamps, so they carry on across an encoder
     /// that was made again for a colour change.
@@ -74,6 +81,17 @@ pub struct EncodeFuture {
 }
 
 impl EncodeFuture {
+    /// Opt into bitstream buffer recycling for this frame.
+    ///
+    /// Returns a [`PooledEncodeFuture`] whose output is a
+    /// [`PooledEncodedPacket`] carrying a [`BitstreamBuffer`]. Dropping the
+    /// `BitstreamBuffer` returns its backing `Vec<u8>` capacity to the
+    /// encoder's bounded internal pool for reuse by subsequent frames.
+    pub fn into_pooled(self) -> PooledEncodeFuture {
+        self.pool.enable();
+        PooledEncodeFuture { inner: self }
+    }
+
     /// The point after which this frame's source may be written again: the
     /// copy into the encoder's input image, the colour conversion, or the
     /// encode itself for a source read directly.
@@ -94,12 +112,11 @@ impl EncodeFuture {
     pub(crate) fn set_released(&mut self, point: TimelinePoint) {
         self.released = point;
     }
-}
 
-impl Future for EncodeFuture {
-    type Output = Result<EncodedPacket>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll_pooled(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<PooledEncodedPacket>> {
         let offset = self.pts_offset;
         match Pin::new(&mut self.rx).poll(cx) {
             Poll::Ready(Ok(result)) => Poll::Ready(result.map(|mut packet| {
@@ -116,12 +133,123 @@ impl Future for EncodeFuture {
     }
 }
 
+impl Future for EncodeFuture {
+    type Output = Result<EncodedPacket>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.poll_pooled(cx)
+            .map(|res| res.map(PooledEncodedPacket::into_packet))
+    }
+}
+
+/// Opt-in pooled counterpart to [`EncodeFuture`], created via
+/// [`EncodeFuture::into_pooled`].
+///
+/// Awaiting it yields a [`PooledEncodedPacket`] whose [`BitstreamBuffer`]
+/// returns its backing `Vec<u8>` to the encoder's internal buffer pool on drop.
+pub struct PooledEncodeFuture {
+    inner: EncodeFuture,
+}
+
+impl PooledEncodeFuture {
+    /// The sync_file asked for with
+    /// [`Frame::signal_sync_file`](crate::Frame::signal_sync_file).
+    #[cfg(feature = "dmabuf")]
+    pub fn take_release_sync_file(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.inner.take_release_sync_file()
+    }
+}
+
+impl Future for PooledEncodeFuture {
+    type Output = Result<PooledEncodedPacket>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.inner).poll_pooled(cx)
+    }
+}
+
 /// Number of encode submissions allowed to be in flight at once.
 ///
 /// See the module docs and `docs` discussion for why 2 is the sweet spot: it
 /// fully overlaps capture/convert/upload of the next frame with the GPU encode
 /// of the current one, while keeping the GPU-serialized DPB chain from growing.
 pub(crate) const ENCODE_PIPELINE_DEPTH: usize = 2;
+
+/// Maximum number of recycled bitstream `Vec<u8>` buffers retained in the pool.
+const BITSTREAM_POOL_MAX_BUFFERS: usize = ENCODE_PIPELINE_DEPTH * 2;
+
+/// Maximum capacity of a single recycled bitstream `Vec<u8>` buffer (4 MiB).
+///
+/// Keyframe spikes that grow a buffer above this cap are dropped on return so
+/// steady-state RSS stays bounded.
+const BITSTREAM_POOL_MAX_CAPACITY: usize = 4 * 1024 * 1024;
+
+/// Bounded pool of reusable `Vec<u8>` buffers shared between the completion
+/// thread and delivered [`PooledEncodedPacket`]s.
+///
+/// Inactive until a consumer opts in via [`EncodeFuture::into_pooled`], so
+/// callers using the default [`EncodedPacket`] (`Vec<u8>`) API incur no mutex
+/// locks and retain zero pooled bytes.
+pub(crate) struct BitstreamBufferPool {
+    enabled: AtomicBool,
+    available: AtomicUsize,
+    buffers: Mutex<Vec<Vec<u8>>>,
+    max_buffers: usize,
+    max_buffer_capacity: usize,
+}
+
+impl BitstreamBufferPool {
+    pub(crate) fn new(max_buffers: usize, max_buffer_capacity: usize) -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            available: AtomicUsize::new(0),
+            buffers: Mutex::new(Vec::with_capacity(max_buffers)),
+            max_buffers,
+            max_buffer_capacity,
+        }
+    }
+
+    pub(crate) fn enable(&self) {
+        self.enabled.store(true, Ordering::Relaxed);
+    }
+
+    /// Pop a cleared buffer from the pool, or allocate an empty `Vec` if none
+    /// is available.
+    pub(crate) fn acquire(&self) -> Vec<u8> {
+        if self.available.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        self.buffers
+            .lock()
+            .ok()
+            .and_then(|mut buffers| {
+                let buf = buffers.pop()?;
+                self.available.store(buffers.len(), Ordering::Relaxed);
+                Some(buf)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Return a buffer to the pool if pooling has been enabled, its capacity
+    /// is non-zero and within the configured cap, and the pool is not already
+    /// full.
+    pub(crate) fn recycle(&self, mut buf: Vec<u8>) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let cap = buf.capacity();
+        if cap == 0 || cap > self.max_buffer_capacity {
+            return;
+        }
+        buf.clear();
+        if let Ok(mut buffers) = self.buffers.lock()
+            && buffers.len() < self.max_buffers
+        {
+            buffers.push(buf);
+            self.available.store(buffers.len(), Ordering::Relaxed);
+        }
+    }
+}
 
 /// Per-frame packet info captured at submit time and attached to the bitstream
 /// when the completion thread reads the slot back.
@@ -177,7 +305,7 @@ pub(crate) enum Delivery {
 /// What the completion thread does with an encode's bitstream.
 enum Deliver {
     /// Resolves a frame's [`EncodeFuture`] once the bitstream is read back.
-    Packet(oneshot::Sender<Result<EncodedPacket>>),
+    Packet(oneshot::Sender<Result<PooledEncodedPacket>>),
     Carry,
 }
 
@@ -188,8 +316,8 @@ enum WorkItem {
     /// A packet made on the CPU, with no encode and no slot: an AV1
     /// `show_existing_frame` header.
     Synthetic {
-        packet: EncodedPacket,
-        result_tx: oneshot::Sender<Result<EncodedPacket>>,
+        packet: PooledEncodedPacket,
+        result_tx: oneshot::Sender<Result<PooledEncodedPacket>>,
     },
 }
 
@@ -311,8 +439,11 @@ pub(crate) struct EncodePipeline {
 
     /// The free slots, shared with the completion thread.
     free_slots: Arc<FreeSlots>,
+    /// Bounded bitstream buffer pool shared with the completion thread and
+    /// opt-in [`PooledEncodeFuture`]s.
+    buffer_pool: Arc<BitstreamBufferPool>,
     /// The senders of the futures no packet was assigned to yet, oldest first.
-    senders: VecDeque<oneshot::Sender<Result<EncodedPacket>>>,
+    senders: VecDeque<oneshot::Sender<Result<PooledEncodedPacket>>>,
     /// Sends submitted work to the completion thread. Dropped on shutdown to end
     /// the thread.
     work_tx: Option<Sender<WorkItem>>,
@@ -421,6 +552,10 @@ impl EncodePipeline {
         }
 
         let free_slots = Arc::new(FreeSlots::new(slots.len()));
+        let buffer_pool = Arc::new(BitstreamBufferPool::new(
+            BITSTREAM_POOL_MAX_BUFFERS,
+            BITSTREAM_POOL_MAX_CAPACITY,
+        ));
         let (work_tx, work_rx) = std::sync::mpsc::channel::<WorkItem>();
 
         // The completion thread only needs a handle to the device; the Vulkan
@@ -428,10 +563,11 @@ impl EncodePipeline {
         // for fence waits, query reads and host-coherent buffer reads.
         let thread_device = device.clone();
         let thread_free = free_slots.clone();
+        let thread_pool = Arc::clone(&buffer_pool);
         let completion_thread = std::thread::Builder::new()
             .name("pixelforge-encode-readback".to_string())
             .spawn(move || {
-                run_completion_thread(thread_device, work_rx, thread_free);
+                run_completion_thread(thread_device, work_rx, thread_free, thread_pool);
             })
             .map_err(|source| PixelForgeError::Io {
                 what: "spawning the readback thread",
@@ -443,6 +579,7 @@ impl EncodePipeline {
             current_slot: 0,
             timeline: TimelineChain::new(context)?,
             free_slots,
+            buffer_pool,
             senders: VecDeque::new(),
             work_tx: Some(work_tx),
             completion_thread: Some(completion_thread),
@@ -496,10 +633,11 @@ impl EncodePipeline {
     /// Make the future of the next packet. Its sender waits until an encode
     /// takes it.
     pub(crate) fn new_future(&mut self) -> EncodeFuture {
-        let (result_tx, result_rx) = oneshot::channel::<Result<EncodedPacket>>();
+        let (result_tx, result_rx) = oneshot::channel::<Result<PooledEncodedPacket>>();
         self.senders.push_back(result_tx);
         EncodeFuture {
             rx: result_rx,
+            pool: Arc::clone(&self.buffer_pool),
             // A wait for 0 is satisfied at once: nothing to release yet.
             released: TimelinePoint::new(self.timeline.semaphore(), 0),
             pts_offset: 0,
@@ -639,7 +777,7 @@ impl EncodePipeline {
 
     /// Resolve the oldest waiting future with a packet made on the CPU, after
     /// every packet submitted before it.
-    pub(crate) fn submit_synthetic(&mut self, packet: EncodedPacket) -> Result<()> {
+    pub(crate) fn submit_synthetic(&mut self, packet: PooledEncodedPacket) -> Result<()> {
         let result_tx = self.senders.pop_front().ok_or_else(|| {
             PixelForgeError::InvalidInput(
                 "submit_synthetic called with no future waiting for the packet".to_string(),
@@ -719,6 +857,7 @@ fn run_completion_thread(
     device: ash::Device,
     work_rx: Receiver<WorkItem>,
     free_slots: Arc<FreeSlots>,
+    buffer_pool: Arc<BitstreamBufferPool>,
 ) {
     // The bitstream of the encodes that go in front of the next packet.
     let mut carried: Option<Result<Vec<u8>>> = None;
@@ -730,13 +869,20 @@ fn run_completion_thread(
                 continue;
             }
         };
-        // Start the packet from any codec header, then read the encoded bitstream
-        // straight onto it — a single copy out of the mapped buffer.
-        let mut data = work.metadata.header.unwrap_or_default();
+        // Reuse a pooled buffer, copy any codec header (and carried bytes)
+        // first, then read the encoded bitstream straight onto it — a single
+        // copy out of the mapped buffer without per-frame heap allocation churn.
+        let mut data = buffer_pool.acquire();
+        if let Some(header) = work.metadata.header.as_deref() {
+            data.extend_from_slice(header);
+        }
         let mut result = Ok(());
         if matches!(deliver, Deliver::Packet(_)) {
             match carried.take() {
-                Some(Ok(bytes)) => data.extend_from_slice(&bytes),
+                Some(Ok(bytes)) => {
+                    data.extend_from_slice(&bytes);
+                    buffer_pool.recycle(bytes);
+                }
                 Some(Err(e)) => result = Err(e),
                 None => {}
             }
@@ -760,9 +906,18 @@ fn run_completion_thread(
                 carried = Some(match (carried.take(), result) {
                     (Some(Ok(mut bytes)), Ok(())) => {
                         bytes.extend_from_slice(&data);
+                        buffer_pool.recycle(data);
                         Ok(bytes)
                     }
-                    (Some(Err(e)), _) | (_, Err(e)) => Err(e),
+                    (Some(Ok(bytes)), Err(e)) => {
+                        buffer_pool.recycle(bytes);
+                        buffer_pool.recycle(data);
+                        Err(e)
+                    }
+                    (Some(Err(e)), _) | (_, Err(e)) => {
+                        buffer_pool.recycle(data);
+                        Err(e)
+                    }
                     (None, Ok(())) => Ok(data),
                 });
                 free_slots.put_back(work.slot_index);
@@ -786,15 +941,21 @@ fn run_completion_thread(
                 .as_nanos() as u64,
         };
 
-        let packet = result.map(|()| EncodedPacket {
-            data,
-            frame_type: work.metadata.frame_type,
-            is_recovery_frame: work.metadata.is_recovery_frame,
-            asks_acknowledgement: work.metadata.asks_acknowledgement,
-            pts: work.metadata.pts,
-            dts: work.metadata.dts,
-            stats,
-        });
+        let packet = match result {
+            Ok(()) => Ok(PooledEncodedPacket {
+                data: BitstreamBuffer::from_pooled(data, Arc::clone(&buffer_pool)),
+                frame_type: work.metadata.frame_type,
+                is_recovery_frame: work.metadata.is_recovery_frame,
+                asks_acknowledgement: work.metadata.asks_acknowledgement,
+                pts: work.metadata.pts,
+                dts: work.metadata.dts,
+                stats,
+            }),
+            Err(err) => {
+                buffer_pool.recycle(data);
+                Err(err)
+            }
+        };
 
         // Resolve the future *before* freeing the slot. This ordering means that
         // once all slots are observed free, every packet has already been
@@ -802,5 +963,176 @@ fn run_completion_thread(
         // receiver (future cancelled) makes the send a no-op, which is fine.
         let _ = result_tx.send(packet);
         free_slots.put_back(work.slot_index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder::EncodedPacketStats;
+
+    fn make_pooled_packet(
+        pool: &Arc<BitstreamBufferPool>,
+        header: Option<&[u8]>,
+        payload: &[u8],
+    ) -> PooledEncodedPacket {
+        let mut data = pool.acquire();
+        if let Some(header) = header {
+            data.extend_from_slice(header);
+        }
+        data.extend_from_slice(payload);
+        PooledEncodedPacket {
+            data: BitstreamBuffer::from_pooled(data, Arc::clone(pool)),
+            frame_type: FrameType::P,
+            is_recovery_frame: false,
+            asks_acknowledgement: false,
+            pts: 0,
+            dts: 0,
+            stats: EncodedPacketStats::default(),
+        }
+    }
+
+    fn make_test_future(
+        pool: &Arc<BitstreamBufferPool>,
+    ) -> (oneshot::Sender<Result<PooledEncodedPacket>>, EncodeFuture) {
+        let (tx, rx) = oneshot::channel();
+        let future = EncodeFuture {
+            rx,
+            pool: Arc::clone(pool),
+            released: TimelinePoint::new(vk::Semaphore::null(), 0),
+            pts_offset: 0,
+            #[cfg(feature = "dmabuf")]
+            release_sync_file: None,
+        };
+        (tx, future)
+    }
+
+    #[test]
+    fn default_vec_future_retains_no_pooled_buffers() {
+        let pool = Arc::new(BitstreamBufferPool::new(4, BITSTREAM_POOL_MAX_CAPACITY));
+        let (tx, future) = make_test_future(&pool);
+        tx.send(Ok(make_pooled_packet(&pool, None, &[0x11u8; 4096])))
+            .unwrap();
+
+        let packet: EncodedPacket = pollster::block_on(future).unwrap();
+        let data: Vec<u8> = packet.data;
+        assert_eq!(data.len(), 4096);
+        drop(data);
+
+        // Pool stays inactive and retains zero buffers for default Vec<u8> callers.
+        assert!(!pool.enabled.load(Ordering::Relaxed));
+        assert_eq!(pool.available.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.buffers.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn pooled_packet_reuses_capacity_across_frames() {
+        let pool = Arc::new(BitstreamBufferPool::new(4, BITSTREAM_POOL_MAX_CAPACITY));
+        pool.enable();
+        let frame_payload = vec![0xABu8; 320 * 1024];
+
+        let first = make_pooled_packet(&pool, Some(&[0x00, 0x00, 0x00, 0x01]), &frame_payload);
+        let first_ptr = first.data.as_ptr();
+        let first_cap = first.data.capacity();
+        assert_eq!(first.data.len(), 4 + frame_payload.len());
+        drop(first);
+
+        let second = make_pooled_packet(&pool, None, &frame_payload);
+        assert_eq!(second.data.len(), frame_payload.len());
+        assert_eq!(second.data.capacity(), first_cap);
+        assert_eq!(second.data.as_ptr(), first_ptr);
+        assert!(second.data.iter().all(|&b| b == 0xAB));
+    }
+
+    #[test]
+    fn moving_packet_data_preserves_pool_ownership_through_packetization() {
+        struct DownstreamPacket {
+            data: BitstreamBuffer,
+            key_frame: bool,
+        }
+
+        let pool = Arc::new(BitstreamBufferPool::new(4, BITSTREAM_POOL_MAX_CAPACITY));
+        let payload = vec![0x5Au8; 312 * 1024];
+
+        let (tx, future) = make_test_future(&pool);
+        let pooled_future = future.into_pooled();
+        tx.send(Ok(make_pooled_packet(&pool, None, &payload)))
+            .unwrap();
+
+        let encoded: PooledEncodedPacket = pollster::block_on(pooled_future).unwrap();
+        let first_ptr = encoded.data.as_ptr();
+        let first_cap = encoded.data.capacity();
+
+        // Moving `encoded.data` out of `PooledEncodedPacket` succeeds (no Drop
+        // on PooledEncodedPacket) and keeps pool ownership alive in `downstream`.
+        let downstream = DownstreamPacket {
+            key_frame: encoded.is_key_frame(),
+            data: encoded.data,
+        };
+        assert!(!downstream.key_frame);
+        // Pool must still be empty while downstream holds the buffer.
+        assert_eq!(pool.buffers.lock().unwrap().len(), 0);
+
+        // Borrow as `&[u8]` for packetization, then drop downstream packet.
+        let slice: &[u8] = &downstream.data;
+        assert_eq!(slice.len(), payload.len());
+        drop(downstream);
+
+        // Dropping the moved BitstreamBuffer returns the allocation to the pool.
+        let reused = pool.acquire();
+        assert_eq!(reused.as_ptr(), first_ptr);
+        assert_eq!(reused.capacity(), first_cap);
+    }
+
+    #[test]
+    fn oversized_buffer_is_discarded_instead_of_pooled() {
+        let cap = 64 * 1024;
+        let pool = Arc::new(BitstreamBufferPool::new(4, cap));
+        pool.enable();
+        let oversized = vec![0xFFu8; cap + 1024];
+
+        let packet = make_pooled_packet(&pool, None, &oversized);
+        assert!(packet.data.capacity() > cap);
+        drop(packet);
+
+        let next = pool.acquire();
+        assert_eq!(next.capacity(), 0);
+    }
+
+    #[test]
+    fn pool_respects_max_buffer_count() {
+        let pool = Arc::new(BitstreamBufferPool::new(2, 64 * 1024));
+        pool.enable();
+        for _ in 0..4 {
+            pool.recycle(Vec::with_capacity(1024));
+        }
+        assert_eq!(pool.buffers.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn replaced_packet_data_and_into_vec_work_with_pool() {
+        let pool = Arc::new(BitstreamBufferPool::new(4, 64 * 1024));
+        pool.enable();
+
+        // Replacing `packet.data` (as HDR SEI injection does) immediately
+        // drops the old pooled buffer back into the pool.
+        let mut packet = make_pooled_packet(&pool, Some(&[1, 2]), &[3, 4, 5]);
+        let original_ptr = packet.data.as_ptr();
+        let original_cap = packet.data.capacity();
+        packet.data = vec![9u8; 4096].into();
+
+        // The original pooled buffer is already back in the pool even before
+        // `packet` is dropped.
+        let reused = pool.acquire();
+        assert_eq!(reused.as_ptr(), original_ptr);
+        assert_eq!(reused.capacity(), original_cap);
+        drop(packet);
+
+        // Taking ownership via `into_vec` / `into_data` opts the buffer out of
+        // the pool.
+        let packet = make_pooled_packet(&pool, None, &[7u8; 1024]);
+        let owned = packet.data.into_vec();
+        assert_eq!(owned.len(), 1024);
+        assert_eq!(pool.buffers.lock().unwrap().len(), 0);
     }
 }

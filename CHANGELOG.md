@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Add an opt-in bitstream buffer recycling path for consumers: `EncodeFuture::into_pooled()` returns a `PooledEncodeFuture` resolving to `PooledEncodedPacket`, whose `data` field is a `BitstreamBuffer` (`Deref<Target = [u8]>`) that returns its backing `Vec<u8>` allocation to the encoder's bounded internal pool on drop. Existing `EncodeFuture` / `EncodedPacket` (`data: Vec<u8>`) callers are completely unaffected, incur zero pool lock overhead, and retain zero pooled memory.
+
 ## [0.17.0] - 23-12-2026
 
 ### Added

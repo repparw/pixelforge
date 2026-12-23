@@ -33,8 +33,8 @@ use crate::encoder::resources::{
 };
 use crate::encoder::rgb::RgbConversionCaps;
 use crate::encoder::{
-    BFrameSupport, ColorDescription, EncodeConfig, EncodedPacket, EncodedPacketStats, FrameType,
-    RateControl, StreamColor,
+    BFrameSupport, ColorDescription, EncodeConfig, EncodedPacketStats, FrameType,
+    PooledEncodedPacket, RateControl, StreamColor,
 };
 use crate::error::{PixelForgeError, Result};
 use crate::sync::TimelinePoint;
@@ -970,8 +970,8 @@ impl<C: VideoCodec> CodecEncoder<C> {
         {
             let hidden = self.common.hidden_frames.swap_remove(index);
             let latency = hidden.submitted.elapsed().as_nanos() as u64;
-            self.common.pipeline.submit_synthetic(EncodedPacket {
-                data: hidden.show_packet,
+            self.common.pipeline.submit_synthetic(PooledEncodedPacket {
+                data: super::BitstreamBuffer::new(hidden.show_packet),
                 frame_type: hidden.frame_type,
                 is_recovery_frame: false,
                 asks_acknowledgement: hidden.asks_acknowledgement,

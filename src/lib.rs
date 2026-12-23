@@ -566,9 +566,10 @@ pub use decoder::{
 #[cfg(feature = "dmabuf")]
 pub use encoder::external::{DmaBuf, DmaBufFormat, DmaBufImage, DmaBufModifier, DmaBufPlane};
 pub use encoder::{
-    BFrameReferences, BFrameSupport, BitDepth, ChromaFormat, Codec, ColorDescription, Dimensions,
-    EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint, EncodedPacket, Encoder,
-    EncoderTuningMode, Frame, FrameRate, FrameType, MAX_B_FRAMES, RateControl,
+    BFrameReferences, BFrameSupport, BitDepth, BitstreamBuffer, ChromaFormat, Codec,
+    ColorDescription, Dimensions, EncodeConfig, EncodeContentHint, EncodeFuture, EncodeUsageHint,
+    EncodedPacket, Encoder, EncoderTuningMode, Frame, FrameRate, FrameType, MAX_B_FRAMES,
+    PooledEncodeFuture, PooledEncodedPacket, RateControl,
 };
 pub use encoder::{
     Conversion, ConversionPreference, Handoff, InputSlot, RgbSource, Source, SourceImage,

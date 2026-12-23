@@ -327,6 +327,22 @@ pub(crate) fn find_memory_type(
     })
 }
 
+pub(crate) fn select_bitstream_memory_type(
+    memory_props: &vk::PhysicalDeviceMemoryProperties,
+    type_filter: u32,
+    usage: vk::BufferUsageFlags,
+) -> Option<u32> {
+    let host_coherent =
+        vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    if usage.contains(vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR) {
+        let host_cached = host_coherent | vk::MemoryPropertyFlags::HOST_CACHED;
+        if let Some(index) = find_memory_type(memory_props, type_filter, host_cached) {
+            return Some(index);
+        }
+    }
+    find_memory_type(memory_props, type_filter, host_coherent)
+}
+
 pub(crate) fn create_bitstream_buffer(
     context: &VideoContext,
     size: usize,
@@ -349,18 +365,24 @@ pub(crate) fn create_bitstream_buffer(
 
     // The CPU reads an encoder's output back every frame, which is slow from
     // uncached (write-combined) memory, so prefer a cached type for it.
-    let props = context.memory_properties();
-    let types = mem_requirements.memory_type_bits;
-    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-    let cached = coherent | vk::MemoryPropertyFlags::HOST_CACHED;
-    let read_back = usage.contains(vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR);
-    let memory_type_index = read_back
-        .then(|| find_memory_type(props, types, cached))
-        .flatten()
-        .or_else(|| find_memory_type(props, types, coherent))
-        .ok_or_else(|| {
-            PixelForgeError::NoSuitableDevice("No suitable memory type for buffer".to_string())
-        })?;
+    let memory_type_index = select_bitstream_memory_type(
+        context.memory_properties(),
+        mem_requirements.memory_type_bits,
+        usage,
+    )
+    .ok_or_else(|| {
+        PixelForgeError::NoSuitableDevice("No suitable memory type for buffer".to_string())
+    })?;
+
+    let memory_flags =
+        context.memory_properties().memory_types[memory_type_index as usize].property_flags;
+    tracing::debug!(
+        size,
+        ?usage,
+        memory_type_index,
+        ?memory_flags,
+        "Selected bitstream buffer memory type"
+    );
 
     let alloc_info = vk::MemoryAllocateInfo::default()
         .allocation_size(mem_requirements.size)
@@ -752,5 +774,134 @@ impl SlotSync {
     pub(crate) fn set_free(&self, index: usize) {
         self.busy.lock().unwrap()[index] = false;
         self.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory_properties(flags: &[vk::MemoryPropertyFlags]) -> vk::PhysicalDeviceMemoryProperties {
+        let mut props = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: flags.len() as u32,
+            ..Default::default()
+        };
+        for (i, &property_flags) in flags.iter().enumerate() {
+            props.memory_types[i].property_flags = property_flags;
+        }
+        props
+    }
+
+    #[test]
+    fn find_memory_type_respects_filter_and_flags() {
+        let props = memory_properties(&[
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        ]);
+
+        assert_eq!(
+            find_memory_type(
+                &props,
+                0b111,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ),
+            Some(1)
+        );
+        // Filtering out index 1 selects index 2.
+        assert_eq!(
+            find_memory_type(
+                &props,
+                0b101,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            find_memory_type(
+                &props,
+                0b001,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn encode_bitstream_prefers_host_cached_coherent_memory() {
+        let props = memory_properties(&[
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        ]);
+
+        assert_eq!(
+            select_bitstream_memory_type(&props, 0b111, vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR,),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn encode_bitstream_falls_back_to_host_coherent_when_no_cached_coherent_exists() {
+        // Non-coherent HOST_CACHED must not be selected because readback does
+        // not call vkInvalidateMappedMemoryRanges.
+        let props = memory_properties(&[
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ]);
+
+        assert_eq!(
+            select_bitstream_memory_type(&props, 0b111, vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR,),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn encode_bitstream_falls_back_when_cached_type_excluded_by_filter() {
+        let props = memory_properties(&[
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        ]);
+
+        assert_eq!(
+            select_bitstream_memory_type(&props, 0b01, vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR,),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn decode_bitstream_keeps_write_combined_host_coherent_memory() {
+        let props = memory_properties(&[
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+        ]);
+
+        assert_eq!(
+            select_bitstream_memory_type(&props, 0b111, vk::BufferUsageFlags::VIDEO_DECODE_SRC_KHR,),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn select_bitstream_memory_type_returns_none_without_host_coherent() {
+        let props = memory_properties(&[
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
+        ]);
+
+        assert_eq!(
+            select_bitstream_memory_type(&props, 0b11, vk::BufferUsageFlags::VIDEO_ENCODE_DST_KHR,),
+            None
+        );
     }
 }
