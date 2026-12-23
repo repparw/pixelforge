@@ -441,9 +441,7 @@ fn encode_reference(
     let mut stream = Vec::new();
     for frame in frames {
         input.upload(YuvLayout::Nv12, frame)?;
-        stream.extend_from_slice(
-            &pollster::block_on(encoder.submit(Frame::image(input.source()))?)?.data,
-        );
+        stream.extend(pollster::block_on(encoder.submit(Frame::image(input.source()))?)?.data);
     }
     Ok(stream)
 }
@@ -459,7 +457,7 @@ fn encode_external(
     for frame in frames {
         producer.write(frame)?;
         let packet = pollster::block_on(encoder.submit(Frame::external(external))?)?;
-        stream.extend_from_slice(&packet.data);
+        stream.extend(packet.data);
     }
     Ok(stream)
 }
@@ -550,7 +548,7 @@ fn b_frames_copy_the_buffer() -> Result<(), Box<dyn std::error::Error>> {
         encoder.flush()?;
         let mut reference = Vec::new();
         for future in pending {
-            reference.extend_from_slice(&pollster::block_on(future)?.data);
+            reference.extend(pollster::block_on(future)?.data);
         }
 
         let mut encoder = Encoder::new(context.clone(), config)?;
@@ -593,7 +591,7 @@ fn b_frames_copy_the_buffer() -> Result<(), Box<dyn std::error::Error>> {
         encoder.flush()?;
         let mut stream = Vec::new();
         for future in pending {
-            stream.extend_from_slice(&pollster::block_on(future)?.data);
+            stream.extend(pollster::block_on(future)?.data);
         }
         assert!(stream == reference, "{codec:?}: copied input differs");
     }
@@ -667,13 +665,9 @@ fn rgb_buffers_are_converted_directly() -> Result<(), Box<dyn std::error::Error>
                 layout: vk::ImageLayout::GENERAL,
             },
         )?;
-        reference.extend_from_slice(
-            &pollster::block_on(reference_encoder.submit(Frame::image(&image))?)?.data,
-        );
+        reference.extend(pollster::block_on(reference_encoder.submit(Frame::image(&image))?)?.data);
         producer.write(&data)?;
-        stream.extend_from_slice(
-            &pollster::block_on(encoder.submit(Frame::external(&allocated))?)?.data,
-        );
+        stream.extend(pollster::block_on(encoder.submit(Frame::external(&allocated))?)?.data);
     }
     assert!(stream == reference, "converted DMA-BUF differs");
     Ok(())

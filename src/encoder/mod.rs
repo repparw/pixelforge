@@ -787,7 +787,7 @@ impl EncodeConfig {
 pub use api::Encoder;
 pub use bframes::{BFrameReferences, BFrameSupport, MAX_B_FRAMES};
 pub use frame::{Frame, InputSlot};
-pub use pipeline::EncodeFuture;
+pub use pipeline::{EncodeFuture, PooledEncodeFuture};
 pub use source::{Conversion, ConversionPreference, RgbSource, Source};
 
 pub use source_image::{Handoff, SourceImage};
@@ -808,12 +808,13 @@ pub struct EncodedPacketStats {
 /// Owned encoded bitstream bytes that return their backing allocation to the
 /// encoder's internal buffer pool when dropped.
 ///
-/// `BitstreamBuffer` dereferences to `[u8]`, so callers can inspect or
-/// packetize the bytes directly (`&packet.data`) while keeping pool ownership
-/// alive until the buffer is dropped. Moving `packet.data` out of an
-/// [`EncodedPacket`] (for example into a downstream packet wrapper struct)
-/// preserves pool ownership all the way through packetization without hitting
-/// `E0509`.
+/// Obtained from [`PooledEncodedPacket::data`] when a consumer opts into
+/// pooling via [`EncodeFuture::into_pooled`]. `BitstreamBuffer` dereferences
+/// to `[u8]`, so callers can inspect or packetize the bytes directly
+/// (`&packet.data`) while keeping pool ownership alive until the buffer is
+/// dropped. Moving `packet.data` out of a [`PooledEncodedPacket`] (for example
+/// into a downstream packet wrapper struct) preserves pool ownership all the
+/// way through packetization without hitting `E0509`.
 ///
 /// Call [`BitstreamBuffer::into_vec`] (or `Vec::from(buf)`) only when an owned
 /// `Vec<u8>` is required (for example, handing bytes off to an async sink);
@@ -977,17 +978,10 @@ impl Drop for BitstreamBuffer {
 }
 
 /// Encoded video packet.
-///
-/// [`data`](Self::data) is a [`BitstreamBuffer`] that dereferences to `[u8]`
-/// and returns its backing `Vec<u8>` to the encoder's internal buffer pool
-/// when dropped. Because `EncodedPacket` itself does not implement [`Drop`],
-/// callers can move `packet.data` out of the struct directly (for example into
-/// a downstream packet wrapper) while preserving pool ownership through
-/// packetization.
 #[derive(Debug, Clone)]
 pub struct EncodedPacket {
     /// Encoded bitstream data.
-    pub data: BitstreamBuffer,
+    pub data: Vec<u8>,
     /// Frame type.
     pub frame_type: FrameType,
     /// Whether this is the first frame shown after
@@ -1016,19 +1010,54 @@ pub struct EncodedPacket {
 }
 
 impl EncodedPacket {
-    /// Create a packet with the given bitstream data, frame type, and
+    /// Whether a decoder can start at this packet: an IDR frame.
+    pub fn is_key_frame(&self) -> bool {
+        self.frame_type == FrameType::Idr
+    }
+}
+
+/// Encoded video packet whose bitstream buffer is recycled back into the
+/// encoder's internal pool when dropped.
+///
+/// Opt-in counterpart to [`EncodedPacket`], obtained by awaiting
+/// [`EncodeFuture::into_pooled`]. [`data`](Self::data) is a [`BitstreamBuffer`]
+/// that dereferences to `[u8]` and returns its backing `Vec<u8>` to the
+/// encoder's bounded pool on drop. Because `PooledEncodedPacket` itself does
+/// not implement [`Drop`], callers can move `packet.data` directly into a
+/// downstream packet wrapper while preserving pool ownership through
+/// packetization.
+#[derive(Debug, Clone)]
+pub struct PooledEncodedPacket {
+    /// Encoded bitstream data backed by the encoder's buffer pool.
+    pub data: BitstreamBuffer,
+    /// Frame type.
+    pub frame_type: FrameType,
+    /// Whether this is the first frame shown after
+    /// [`Encoder::invalidate_reference_frames`](crate::Encoder::invalidate_reference_frames)
+    /// returned `true`.
+    pub is_recovery_frame: bool,
+    /// Whether the client should acknowledge this frame once it has decoded it.
+    pub asks_acknowledgement: bool,
+    /// Presentation timestamp: the number of the frame in the order it was
+    /// submitted.
+    pub pts: u64,
+    /// Decode timestamp.
+    pub dts: i64,
+    /// Stats about the packet.
+    pub stats: EncodedPacketStats,
+}
+
+impl PooledEncodedPacket {
+    /// Create a pooled packet with the given bitstream data, frame type, and
     /// timestamps.
     ///
-    /// Accepts either a [`BitstreamBuffer`] or a `Vec<u8>`. Optional fields
-    /// ([`is_recovery_frame`](Self::is_recovery_frame),
-    /// [`asks_acknowledgement`](Self::asks_acknowledgement), and
-    /// [`stats`](Self::stats)) default to `false` and
-    /// [`EncodedPacketStats::default`] and can be modified directly.
+    /// Accepts either a [`BitstreamBuffer`] or a `Vec<u8>`.
     ///
     /// ```
-    /// use pixelforge::{BitstreamBuffer, EncodedPacket, FrameType};
+    /// use pixelforge::{BitstreamBuffer, FrameType, PooledEncodedPacket};
     ///
-    /// let mut packet = EncodedPacket::new(vec![0x00, 0x00, 0x00, 0x01, 0x67], FrameType::Idr, 0, 0);
+    /// let mut packet =
+    ///     PooledEncodedPacket::new(vec![0x00, 0x00, 0x00, 0x01, 0x67], FrameType::Idr, 0, 0);
     /// assert!(packet.is_key_frame());
     /// packet.frame_type = FrameType::P;
     /// assert!(!packet.is_key_frame());
@@ -1059,14 +1088,30 @@ impl EncodedPacket {
         self.frame_type == FrameType::Idr
     }
 
+    /// Convert into an unpooled [`EncodedPacket`] backed by `Vec<u8>`,
+    /// detaching the buffer from the encoder's pool.
+    pub fn into_packet(self) -> EncodedPacket {
+        EncodedPacket {
+            data: self.data.into_vec(),
+            frame_type: self.frame_type,
+            is_recovery_frame: self.is_recovery_frame,
+            asks_acknowledgement: self.asks_acknowledgement,
+            pts: self.pts,
+            dts: self.dts,
+            stats: self.stats,
+        }
+    }
+
     /// Consume the packet and return its underlying `Vec<u8>` without
     /// returning it to the encoder's buffer pool.
-    ///
-    /// Prefer moving `packet.data` as a [`BitstreamBuffer`] (or borrowing
-    /// `&packet.data`) through packetization so the buffer is recycled on
-    /// drop.
     pub fn into_data(self) -> Vec<u8> {
         self.data.into_vec()
+    }
+}
+
+impl From<PooledEncodedPacket> for EncodedPacket {
+    fn from(packet: PooledEncodedPacket) -> Self {
+        packet.into_packet()
     }
 }
 
@@ -1392,21 +1437,32 @@ mod tests {
 
         #[test]
         fn test_packet_creation() {
-            let mut packet =
-                EncodedPacket::new(vec![0x00, 0x00, 0x00, 0x01, 0x67], FrameType::Idr, 0, 0);
+            let packet = EncodedPacket {
+                data: vec![0x00, 0x00, 0x00, 0x01, 0x67],
+                frame_type: FrameType::Idr,
+                is_recovery_frame: false,
+                asks_acknowledgement: false,
+                pts: 0,
+                dts: 0,
+                stats: EncodedPacketStats::default(),
+            };
 
             assert!(packet.is_key_frame());
-            assert!(!packet.is_recovery_frame);
-            assert!(!packet.asks_acknowledgement);
             assert_eq!(packet.data.len(), 5);
-            assert_eq!(packet.pts, 0);
-            assert_eq!(packet.dts, 0);
 
-            packet.frame_type = FrameType::P;
+            let packet = EncodedPacket {
+                frame_type: FrameType::P,
+                ..packet
+            };
             assert!(!packet.is_key_frame());
 
-            let owned = packet.into_data();
-            assert_eq!(owned, vec![0x00, 0x00, 0x00, 0x01, 0x67]);
+            let mut pooled =
+                PooledEncodedPacket::new(vec![0x00, 0x00, 0x00, 0x01, 0x67], FrameType::Idr, 1, 1);
+            assert!(pooled.is_key_frame());
+            pooled.frame_type = FrameType::P;
+            assert!(!pooled.is_key_frame());
+            let converted: EncodedPacket = pooled.into();
+            assert_eq!(converted.data, vec![0x00, 0x00, 0x00, 0x01, 0x67]);
         }
     }
 

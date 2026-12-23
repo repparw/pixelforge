@@ -9,12 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add `BitstreamBuffer` (re-exported at the crate root), a `Deref<Target = [u8]>` buffer type that returns its backing `Vec<u8>` to the encoder's internal pool on drop, with `BitstreamBuffer::into_vec` and `From<Vec<u8>>` / `From<BitstreamBuffer> for Vec<u8>` conversions.
-- Add `EncodedPacket::new` and `EncodedPacket::into_data` convenience helpers.
-
-### Changed
-
-- **Breaking:** `EncodedPacket::data` is now a `BitstreamBuffer` instead of `Vec<u8>`. `EncodedPacket` itself does not implement `Drop` and has no private fields, so moving `packet.data` out of `EncodedPacket` (e.g. into a downstream wrapper struct) succeeds without `E0509` and preserves pool ownership through packetization until the `BitstreamBuffer` is dropped. Callers storing `packet.data` should store `BitstreamBuffer` (which derefs to `&[u8]`) to benefit from recycling, or call `packet.data.into_vec()` / `packet.into_data()` only when an unpooled `Vec<u8>` is required.
+- Add an opt-in bitstream buffer recycling path for consumers: `EncodeFuture::into_pooled()` returns a `PooledEncodeFuture` resolving to `PooledEncodedPacket`, whose `data` field is a `BitstreamBuffer` (`Deref<Target = [u8]>`) that returns its backing `Vec<u8>` allocation to the encoder's bounded internal pool on drop. Existing `EncodeFuture` / `EncodedPacket` (`data: Vec<u8>`) callers are completely unaffected, incur zero pool lock overhead, and retain zero pooled memory.
 
 ## [0.17.0] - 23-12-2026
 

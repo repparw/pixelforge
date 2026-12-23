@@ -76,7 +76,7 @@ fn encode(
             input.upload_to(&slot, layout, &data)?;
             encoder.submit(Frame::input(slot))?
         };
-        stream.extend_from_slice(&pollster::block_on(packet)?.data);
+        stream.extend(pollster::block_on(packet)?.data);
     }
     Ok(stream)
 }

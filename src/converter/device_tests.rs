@@ -798,7 +798,7 @@ fn by_hand_and_by_encoder(
     for (_, src) in &sources {
         let slot = by_hand.input_slot()?;
         convert_into(&mut converter, src.image, slot.image())?;
-        a.extend_from_slice(&pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
+        a.extend(pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
     }
 
     let mut b = Vec::new();
@@ -808,11 +808,11 @@ fn by_hand_and_by_encoder(
         if pipelined {
             pending.push(packet);
         } else {
-            b.extend_from_slice(&pollster::block_on(packet)?.data);
+            b.extend(pollster::block_on(packet)?.data);
         }
     }
     for packet in pending {
-        b.extend_from_slice(&pollster::block_on(packet)?.data);
+        b.extend(pollster::block_on(packet)?.data);
     }
     drop(sources);
     Ok((a, b))
@@ -897,7 +897,7 @@ fn encode_is_deterministic() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let slot = encoder.input_slot()?;
                 convert_into(&mut converter, src.image, slot.image())?;
-                packets.push(pollster::block_on(encoder.submit(Frame::input(slot))?)?.into_data());
+                packets.push(pollster::block_on(encoder.submit(Frame::input(slot))?)?.data);
             }
             Ok(packets)
         };
@@ -954,7 +954,7 @@ fn an_encoder_scales_a_larger_source() -> Result<(), Box<dyn std::error::Error>>
         let src = unsafe { create_src_image(&context, big_width, big_height, &pixels)? };
         let slot = by_hand.input_slot()?;
         convert_into(&mut converter, src.image, slot.image())?;
-        a.extend_from_slice(&pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
+        a.extend(pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
         let image = SourceImage::new(
             &context,
             src.image,
@@ -962,7 +962,7 @@ fn an_encoder_scales_a_larger_source() -> Result<(), Box<dyn std::error::Error>>
                 layout: vk::ImageLayout::GENERAL,
             },
         )?;
-        b.extend_from_slice(&pollster::block_on(by_encoder.submit(Frame::image(&image))?)?.data);
+        b.extend(pollster::block_on(by_encoder.submit(Frame::image(&image))?)?.data);
         image.wait_released()?;
     }
     assert!(!a.is_empty());

@@ -114,7 +114,7 @@ fn repeat_encodes_the_last_frame_again() -> Result<(), Box<dyn std::error::Error
         input.upload(YuvLayout::I420, &yuv)?;
         let packet = pollster::block_on(encoder.submit(Frame::image(input.source()))?)?;
         keys.push(packet.is_key_frame());
-        stream.extend_from_slice(&packet.data);
+        stream.extend(packet.data);
     }
     // The source changes, and the repeats must not see it.
     let mut yuv = vec![128u8; plane * 3 / 2];
@@ -124,7 +124,7 @@ fn repeat_encodes_the_last_frame_again() -> Result<(), Box<dyn std::error::Error
         encoder.request_idr();
         let packet = pollster::block_on(encoder.repeat()?)?;
         keys.push(packet.is_key_frame());
-        stream.extend_from_slice(&packet.data);
+        stream.extend(packet.data);
     }
     assert_eq!(keys, [true, false, false, true, true]);
 
