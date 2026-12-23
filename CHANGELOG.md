@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `EncodedPacket::data` is now a `BitstreamBuffer` instead of `Vec<u8>`. `EncodedPacket` itself does not implement `Drop` and has no private fields, so moving `packet.data` out of `EncodedPacket` (e.g. into a downstream wrapper struct) succeeds without `E0509` and preserves pool ownership through packetization until the `BitstreamBuffer` is dropped. Callers storing `packet.data` should store `BitstreamBuffer` (which derefs to `&[u8]`) to benefit from recycling, or call `packet.data.into_vec()` / `packet.into_data()` only when an unpooled `Vec<u8>` is required.
 
+## [0.17.0] - 23-12-2026
+
+### Added
+
+- Add packed 4:4:4 with `EncodeConfig::with_packed_yuv444`: a 4:2:0 stream that carries full-resolution chroma, for decoders without 4:4:4. `packed_yuv444_size` gives the coded size.
+- Add `VideoContext::supports_encode_size`: whether the device can encode pictures of a given size.
+
+### Changed
+
+- `EncodeConfig` has a new public field, `packed_picture`. Code that builds it with a struct literal must set it.
+
 ## [0.16.0] - 20-12-2026
 
 ### Added
